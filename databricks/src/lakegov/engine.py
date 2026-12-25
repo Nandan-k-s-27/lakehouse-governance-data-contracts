@@ -2,11 +2,19 @@
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
 
 Row = dict[str, Any]
+CATALOG_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def validate_catalog(catalog: str) -> str:
+    if not isinstance(catalog, str) or not CATALOG_RE.fullmatch(catalog):
+        raise ValueError(f"Invalid catalog name: {catalog!r}")
+    return catalog
 
 
 class Engine(Protocol):
@@ -24,7 +32,8 @@ class Engine(Protocol):
 
 
 def _aware(value: Any) -> Any:
-    # Spark returns timestamps without a zone, in the local time of this process.
+    # Classic PySpark returns timestamps without a zone, in the driver OS local time (assuming driver TZ == JVM TZ).
+    # Caveat: Arrow-backed or UTC-naive timestamps shift by the OS offset if driver TZ is not UTC.
     return value.astimezone(UTC) if isinstance(value, datetime) else value
 
 
@@ -32,7 +41,7 @@ class SparkEngine:
     """Databricks serverless or any Spark session with Unity Catalog."""
 
     def __init__(self, spark: Any, catalog: str, volumes: str = "/Volumes") -> None:
-        self.spark, self.catalog, self._volumes = spark, catalog, Path(volumes)
+        self.spark, self.catalog, self._volumes = spark, validate_catalog(catalog), Path(volumes)
         spark.conf.set("spark.sql.session.timeZone", "UTC")
 
     def sql(self, text: str) -> list[Row]:

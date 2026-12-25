@@ -72,17 +72,17 @@ def _seed_asha(landing: Path, lake: Lake) -> None:
 
 
 def _build(root: Path, mode: str) -> None:
-    lake = Lake(root)
-    if mode == "empty":
-        governance.deploy(lake, GOVERNANCE)
-        return
-    governance.deploy(lake, GOVERNANCE, mode)
-    landing = lake.volume("landing", "files")
-    world = fill(landing, lake.now(), customers=60, orders=160, tickets=60)
-    _seed_asha(landing, lake)
-    (root / "planted.json").write_text(json.dumps(world.planted))
-    pipeline.ingest(lake, Contract.load(CONTRACT))
-    pipeline.transform(lake)
+    with Lake(root) as lake:
+        if mode == "empty":
+            governance.deploy(lake, GOVERNANCE)
+            return
+        governance.deploy(lake, GOVERNANCE, mode)
+        landing = lake.volume("landing", "files")
+        world = fill(landing, lake.now(), customers=60, orders=160, tickets=60)
+        _seed_asha(landing, lake)
+        (root / "planted.json").write_text(json.dumps(world.planted), encoding="utf-8")
+        pipeline.ingest(lake, Contract.load(CONTRACT))
+        pipeline.transform(lake)
 
 
 @pytest.fixture(scope="session")
@@ -95,7 +95,14 @@ def baseline(tmp_path_factory, worker_id):
         target = shared / f"baseline-{mode}"
         with FileLock(f"{target}.lock"):
             if not (target / ".done").exists():
-                _build(target, mode)
+                if target.exists():
+                    shutil.rmtree(target)
+                try:
+                    _build(target, mode)
+                except BaseException:
+                    if target.exists():
+                        shutil.rmtree(target)
+                    raise
                 (target / ".done").touch()
         return target
 

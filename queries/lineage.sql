@@ -8,13 +8,14 @@ WITH RECURSIVE edges AS (
       AND target_table_full_name IS NOT NULL
       AND source_table_full_name <> target_table_full_name
 ),
-upstream (table_name, hops) AS (
-    SELECT '${catalog}.gold.daily_sales', 0
+upstream (table_name, hops, path) AS (
+    SELECT '${catalog}.gold.daily_sales', 0, array('${catalog}.gold.daily_sales')
     UNION ALL
-    SELECT e.source, u.hops + 1
+    SELECT e.source, u.hops + 1, concat(u.path, array(e.source))
     FROM upstream AS u
     JOIN edges AS e ON e.target = u.table_name
     WHERE u.hops < 6
+      AND NOT array_contains(u.path, e.source)
 )
 SELECT table_name, MIN(hops) AS hops
 FROM upstream

@@ -93,7 +93,7 @@ CREATE TABLE IF NOT EXISTS ${catalog}.silver.orders (
   'delta.enableDeletionVectors' = 'true',
   'delta.deletedFileRetentionDuration' = 'interval 7 days',
   'delta.logRetentionDuration' = 'interval 30 days',
-  'delta.dataSkippingStatsColumns' = 'order_id,region,order_ts'
+  'delta.dataSkippingStatsColumns' = 'order_id,customer_id,region,order_ts'
 );
 
 CREATE TABLE IF NOT EXISTS ${catalog}.silver.support_tickets (
@@ -107,7 +107,7 @@ CREATE TABLE IF NOT EXISTS ${catalog}.silver.support_tickets (
   'delta.enableDeletionVectors' = 'true',
   'delta.deletedFileRetentionDuration' = 'interval 7 days',
   'delta.logRetentionDuration' = 'interval 30 days',
-  'delta.dataSkippingStatsColumns' = 'ticket_id,region,created_at'
+  'delta.dataSkippingStatsColumns' = 'ticket_id,customer_id,region,created_at'
 );
 
 CREATE TABLE IF NOT EXISTS ${catalog}.silver.consents (
@@ -120,7 +120,7 @@ CREATE TABLE IF NOT EXISTS ${catalog}.silver.consents (
   'delta.enableDeletionVectors' = 'true',
   'delta.deletedFileRetentionDuration' = 'interval 7 days',
   'delta.logRetentionDuration' = 'interval 30 days',
-  'delta.dataSkippingStatsColumns' = 'consent_id,given_at'
+  'delta.dataSkippingStatsColumns' = 'consent_id,customer_id,given_at'
 );
 
 CREATE TABLE IF NOT EXISTS ${catalog}.gold.fact_orders (
@@ -134,7 +134,7 @@ CREATE TABLE IF NOT EXISTS ${catalog}.gold.fact_orders (
   'delta.enableDeletionVectors' = 'true',
   'delta.deletedFileRetentionDuration' = 'interval 7 days',
   'delta.logRetentionDuration' = 'interval 30 days',
-  'delta.dataSkippingStatsColumns' = 'order_id,region,order_date'
+  'delta.dataSkippingStatsColumns' = 'order_id,customer_id,region,order_date'
 );
 
 CREATE TABLE IF NOT EXISTS ${catalog}.gold.daily_sales (
@@ -203,6 +203,7 @@ CREATE TABLE IF NOT EXISTS ${catalog}.governance.deletion_evidence (
   detail STRING,
   recorded_at TIMESTAMP
 ) USING DELTA TBLPROPERTIES (
+  'delta.appendOnly' = 'true',
   'delta.enableDeletionVectors' = 'true',
   'delta.deletedFileRetentionDuration' = 'interval 7 days',
   'delta.logRetentionDuration' = 'interval 30 days',

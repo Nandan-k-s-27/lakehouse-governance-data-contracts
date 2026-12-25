@@ -53,14 +53,19 @@ def test_every_job_uses_a_command_that_exists():
     tasks = [t for job in document["resources"]["jobs"].values() for t in job["tasks"]]
     assert len(tasks) >= 6
     for task in tasks:
-        words = [w.replace("${var.policy_mode}", "abac") for w in task["python_wheel_task"]["parameters"]]
+        words = [
+            w.replace("${var.policy_mode}", "abac").replace("${var.catalog}", "lake")
+            for w in task["python_wheel_task"]["parameters"]
+        ]
         parser().parse_args(words)
 
 
 def test_spark_engine_fills_in_the_catalog_and_time_zone():
+    naive = datetime(2026, 1, 1, 12)
+
     class Row:
         def asDict(self):  # noqa: N802
-            return {"at": datetime(2026, 1, 1, 12), "n": 1}
+            return {"at": naive, "n": 1}
 
     class Spark:
         def __init__(self):
@@ -79,5 +84,5 @@ def test_spark_engine_fills_in_the_catalog_and_time_zone():
     engine = SparkEngine(spark, "dev_lake")
     row = engine.sql("SELECT * FROM ${catalog}.silver.orders")[0]
     assert spark.seen == ["SELECT * FROM dev_lake.silver.orders"]
-    assert row["at"].tzinfo is UTC and row["n"] == 1
+    assert row["at"] == naive.astimezone(UTC) and row["at"].tzinfo is UTC and row["n"] == 1
     assert engine.volume("landing", "files").as_posix() == "/Volumes/dev_lake/landing/files"

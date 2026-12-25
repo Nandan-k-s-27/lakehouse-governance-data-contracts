@@ -13,6 +13,7 @@ sync:
 artifacts:
   lakegov:
     type: whl
+    # Clean dist/ before building so jobs.yml's ../../dist/*.whl glob matches only the current wheel.
     build: uv build --wheel
     path: .
 
@@ -32,6 +33,9 @@ targets:
   dev:
     mode: development
     default: true
+    variables:
+      # Isolate dev from prod `lake`; development mode only prefixes jobs and workspace paths, not UC catalogs.
+      catalog: dev_lake
   prod:
     mode: production
     workspace:

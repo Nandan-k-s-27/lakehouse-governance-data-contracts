@@ -63,6 +63,39 @@ class Access:
         return bool(self.row_filter or self.masks)
 
 
+def _norm(name: str) -> str:
+    return name.replace("`", "").lower()
+
+
+def _split_top_level(text: str, sep: str = ",") -> list[str]:
+    """Split on `sep` outside parentheses and single-quoted string literals."""
+    parts, start, depth, quote = [], 0, 0, False
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if quote:
+            if char == "\\" and index + 1 < len(text):
+                index += 2
+                continue
+            if char == "'":
+                if index + 1 < len(text) and text[index + 1] == "'":
+                    index += 2
+                    continue
+                quote = False
+        elif char == "'":
+            quote = True
+        elif char == "(":
+            depth += 1
+        elif char == ")" and depth > 0:
+            depth -= 1
+        elif char == sep and depth == 0:
+            parts.append(text[start:index])
+            start = index + 1
+        index += 1
+    parts.append(text[start:])
+    return parts
+
+
 def _principals(text: str | None) -> frozenset[str]:
     return frozenset(p.strip().strip("`'") for p in (text or "").split(",") if p.strip())
 
@@ -91,6 +124,12 @@ class Policies:
         self.grants: set[tuple[str, str, str]] = set()  # principal, privilege, securable
         self.filters: dict[str, Attachment] = {}
         self.masks: dict[tuple[str, str], Attachment] = {}
+        self._version = 0
+        self._access_cache: dict[tuple[str, tuple[tuple[str, str], ...], frozenset[str], int], Access] = {}
+
+    def has_table_policy(self, table: str) -> bool:
+        key = _norm(table)
+        return key in self.filters or any(t == key for t, _ in self.masks)
 
     # ------------------------------------------------------------ statements
 
@@ -99,26 +138,32 @@ class Policies:
         for pattern, handler in self._handlers():
             if match := re.fullmatch(pattern, sql, re.IGNORECASE | re.DOTALL):
                 handler(**match.groupdict())
+                self._version += 1
+                self._access_cache.clear()
                 return True
-        if re.match(r"(CREATE|DROP|ALTER)\s+(OR\s+REPLACE\s+)?(POLICY|GOVERNED)|GRANT|REVOKE", sql, re.IGNORECASE):
+        if re.match(
+            r"(CREATE|DROP|ALTER)\s+(OR\s+REPLACE\s+)?(POLICY|GOVERNED|FUNCTION)|GRANT|REVOKE", sql, re.IGNORECASE
+        ):
             raise LakeError("PARSE_SYNTAX_ERROR", f"Not understood by the local stand-in: {sql[:80]}")
         return False
 
     def _handlers(self):
+        quoted = r"'(?:\\.|''|[^'\\])*'"
         policy = (
             rf"CREATE\s+(?P<replace>OR\s+REPLACE\s+)?POLICY\s+(?P<name>\w+)\s+ON\s+(CATALOG|SCHEMA|TABLE)\s+(?P<scope>{NAME})\s+"
-            rf"(COMMENT\s+'[^']*'\s+)?(?P<kind>COLUMN\s+MASK|ROW\s+FILTER)\s+(?P<function>{NAME})\s+"
+            rf"(COMMENT\s+{quoted}\s+)?(?P<kind>COLUMN\s+MASK|ROW\s+FILTER)\s+(?P<function>{NAME})\s+"
             r"TO\s+(?P<to>.+?)(\s+EXCEPT\s+(?P<exempt>.+?))?\s+FOR\s+TABLES\s+MATCH\s+COLUMNS\s+(?P<matches>.+?)"
             r"(\s+ON\s+COLUMN\s+(?P<target>\w+))?(\s+USING\s+COLUMNS\s*\((?P<arguments>[^)]*)\))?"
         )
         return [
-            (r"CREATE\s+GOVERNED\s+TAG\s+(?P<tag>\w+)(\s+DESCRIPTION\s+'[^']*')?\s+VALUES\s*\((?P<values>.*)\)", self._tag),
+            (rf"CREATE\s+GOVERNED\s+TAG\s+(?P<tag>\w+)(\s+DESCRIPTION\s+{quoted})?\s+VALUES\s*\((?P<values>.*)\)", self._tag),
+            (r"DROP\s+GOVERNED\s+TAG\s+(?P<if_exists>IF\s+EXISTS\s+)?(?P<tag>\w+)", self._drop_tag),
             (rf"ALTER\s+TABLE\s+(?P<table>{NAME})\s+ALTER\s+COLUMN\s+(?P<column>\w+)\s+SET\s+TAGS\s*\((?P<tags>.*)\)", self._set_tags),
             (policy, self._policy),
             (rf"DROP\s+POLICY\s+(?P<name>\w+)\s+ON\s+(CATALOG|SCHEMA|TABLE)\s+(?P<scope>{NAME})", self._drop_policy),
             (rf"GRANT\s+(?P<privileges>.+?)\s+ON\s+(CATALOG|SCHEMA|TABLE|VOLUME)\s+(?P<securable>{NAME})\s+TO\s+(?P<principal>.+)", self._grant),
             (rf"REVOKE\s+(?P<privileges>.+?)\s+ON\s+(CATALOG|SCHEMA|TABLE|VOLUME)\s+(?P<securable>{NAME})\s+FROM\s+(?P<principal>.+)", self._revoke),
-            (rf"CREATE\s+OR\s+REPLACE\s+FUNCTION\s+(?P<name>{NAME})\s*\((?P<parameters>[^)]*)\)\s+RETURNS\s+(?P<returns>\w+)\s+RETURN\s+(?P<body>.+)", self._function),
+            (rf"CREATE\s+OR\s+REPLACE\s+FUNCTION\s+(?P<name>{NAME})\s*\((?P<parameters>(?:[^()]+|\([^()]*\))*)\)\s+RETURNS\s+(?P<returns>\w+(?:\([^)]*\))?)\s+RETURN\s+(?P<body>.+)", self._function),
             (rf"ALTER\s+TABLE\s+(?P<table>{NAME})\s+SET\s+ROW\s+FILTER\s+(?P<function>{NAME})\s+ON\s*\((?P<columns>[^)]*)\)", self._attach_filter),
             (rf"ALTER\s+TABLE\s+(?P<table>{NAME})\s+ALTER\s+COLUMN\s+(?P<column>\w+)\s+SET\s+MASK\s+(?P<function>{NAME})(\s+USING\s+COLUMNS\s*\((?P<constants>[^)]*)\))?", self._attach_mask),
         ]  # fmt: skip
@@ -128,26 +173,40 @@ class Policies:
             raise LakeError("ALREADY_EXISTS", f"Governed tag {tag}")
         self.tag_values[tag] = set(re.findall(r"'([^']*)'", values))
 
+    def _drop_tag(self, if_exists: str | None, tag: str) -> None:
+        if tag not in self.tag_values:
+            if if_exists:
+                return
+            raise LakeError("TAG_NOT_FOUND", f"Governed tag {tag}")
+        del self.tag_values[tag]
+
     def _set_tags(self, table: str, column: str, tags: str) -> None:
+        table_key = _norm(table)
         for tag, value in re.findall(r"'([^']*)'\s*=\s*'([^']*)'", tags):
             if tag in self.tag_values and value not in self.tag_values[tag]:
                 raise LakeError("INVALID_TAG_VALUE", f"{value} is not allowed for {tag}")
-            self.column_tags.setdefault((table, column), {})[tag] = value
+            self.column_tags.setdefault((table_key, column), {})[tag] = value
 
     def _policy(self, replace, name, scope, kind, function, to, exempt, matches, target, arguments) -> None:
-        if (scope, name) in self.policies and not replace:
+        scope_key, name_key, func_key = _norm(scope), name.lower(), _norm(function)
+        if (scope_key, name_key) in self.policies and not replace:
             raise LakeError("POLICY_ALREADY_EXISTS", name)
-        if function not in self.functions:
+        if func_key not in self.functions:
             raise LakeError("ROUTINE_NOT_FOUND", function)
         conditions = []
-        for part in re.split(r",\s*(?=(?:NOT\s+)?has_tag)", matches):
-            condition, _, alias = part.strip().rpartition(" ")
+        for part in _split_top_level(matches):
+            part = part.strip()
+            if not part:
+                continue
+            condition, _, alias = part.rpartition(" ")
+            if not condition:
+                raise LakeError("PARSE_SYNTAX_ERROR", f"Missing alias in MATCH COLUMNS: {part}")
             conditions.append((alias, sqlglot.parse_one(re.sub(r"\s+AS$", "", condition, flags=re.IGNORECASE))))
-        self.policies[scope, name] = Policy(
+        self.policies[scope_key, name_key] = Policy(
             name,
-            scope,
+            scope_key,
             "MASK" if "MASK" in kind.upper() else "FILTER",
-            function,
+            func_key,
             _principals(to),
             _principals(exempt),
             tuple(conditions),
@@ -156,33 +215,40 @@ class Policies:
         )
 
     def _drop_policy(self, name: str, scope: str) -> None:
-        if (scope, name) not in self.policies:
+        key = (_norm(scope), name.lower())
+        if key not in self.policies:
             raise LakeError("POLICY_NOT_FOUND", name)
-        del self.policies[scope, name]
+        del self.policies[key]
 
     def _grant(self, privileges: str, securable: str, principal: str) -> None:
-        for privilege in privileges.split(","):
-            self.grants.add((principal.strip("` "), " ".join(privilege.upper().split()), securable))
+        securable_key = _norm(securable)
+        for target in _principals(principal):
+            for privilege in privileges.split(","):
+                self.grants.add((target, " ".join(privilege.upper().split()), securable_key))
 
     def _revoke(self, privileges: str, securable: str, principal: str) -> None:
-        for privilege in privileges.split(","):
-            self.grants.discard((principal.strip("` "), " ".join(privilege.upper().split()), securable))
+        securable_key = _norm(securable)
+        for target in _principals(principal):
+            for privilege in privileges.split(","):
+                self.grants.discard((target, " ".join(privilege.upper().split()), securable_key))
 
     def _function(self, name: str, parameters: str, returns: str, body: str) -> None:
-        pairs = tuple(tuple(p.split()) for p in parameters.split(",") if p.strip())
-        self.functions[name] = Function(pairs, returns, sqlglot.parse_one(body, read="databricks"))
+        pairs = tuple(tuple(p.strip().split(maxsplit=1)) for p in _split_top_level(parameters) if p.strip())
+        self.functions[_norm(name)] = Function(pairs, returns, sqlglot.parse_one(body, read="databricks"))
 
     def _attach_filter(self, table: str, function: str, columns: str) -> None:
-        self._must_exist(function)
-        self.filters[table] = Attachment(function, tuple(c.strip() for c in columns.split(",")))
+        func_key = _norm(function)
+        self._must_exist(func_key)
+        self.filters[_norm(table)] = Attachment(func_key, tuple(c.strip() for c in columns.split(",")))
 
     def _attach_mask(self, table: str, column: str, function: str, constants: str | None) -> None:
-        self._must_exist(function)
+        func_key = _norm(function)
+        self._must_exist(func_key)
         extra = tuple(c.strip() for c in (constants or "").split(",") if c.strip())
-        self.masks[table, column] = Attachment(function, (column,), extra)
+        self.masks[_norm(table), column] = Attachment(func_key, (column,), extra)
 
     def _must_exist(self, function: str) -> None:
-        if function not in self.functions:
+        if _norm(function) not in self.functions:
             raise LakeError("ROUTINE_NOT_FOUND", function)
 
     # ------------------------------------------------------------ decisions
@@ -194,25 +260,30 @@ class Policies:
         """
         if OWNER in groups:
             return
-        catalog, schema, _ = table.split(".")
+        table_key = _norm(table)
+        catalog, schema, _ = table_key.split(".")
         parents = [catalog, f"{catalog}.{schema}"]
-        needed = [("USE CATALOG", parents[:1]), ("USE SCHEMA", parents), (privilege, [*parents, table])]
+        needed = [("USE CATALOG", parents[:1]), ("USE SCHEMA", parents), (privilege, [*parents, table_key])]
         for wanted, places in needed:
             if not any((g, wanted, place) in self.grants for g in groups | {EVERYONE} for place in places):
                 raise LakeError("INSUFFICIENT_PERMISSIONS", f"Needs {wanted} for {table}")
 
     def access(self, table: str, columns: dict[str, str], groups: frozenset[str]) -> Access:
         """The filter and masks for one table and one caller, as Databricks SQL expressions."""
+        table_key = _norm(table)
+        cache_key = (table_key, tuple(columns.items()), groups, self._version)
+        if cached := self._access_cache.get(cache_key):
+            return cached
         result = Access()
         found: dict[str | None, set[tuple[str, tuple[str, ...]]]] = {}
         for policy in self.policies.values():
-            if self._applies(policy, table, groups):
-                self._match(policy, table, columns, found)
-        if table in self.filters:
-            attached = self.filters[table]
+            if self._applies(policy, table_key, groups):
+                self._match(policy, table_key, columns, found)
+        if table_key in self.filters:
+            attached = self.filters[table_key]
             found.setdefault(None, set()).add((attached.function, attached.columns))
         for (masked_table, column), attached in self.masks.items():
-            if masked_table == table:
+            if masked_table == table_key:
                 found.setdefault(column, set()).add((attached.function, (*attached.columns, *attached.constants)))
         for column, calls in found.items():
             if len(calls) > 1:
@@ -225,6 +296,7 @@ class Policies:
                 result.row_filter = expression
             elif column is not None and expression != exp.column(column, quoted=True):
                 result.masks[column] = exp.cast(expression, columns[column], dialect="databricks")
+        self._access_cache[cache_key] = result
         return result
 
     @staticmethod

@@ -2,7 +2,7 @@ apiVersion: v3.2.0
 kind: DataContract
 id: partner-api-orders
 name: Partner API orders
-version: 1.0.0
+version: 1.1.0
 status: active
 domain: commerce
 description:
@@ -35,29 +35,38 @@ schema:
         primaryKey: true
         primaryKeyPosition: 1
         classification: internal
+        logicalTypeOptions:
+          minLength: 1
       - name: customer_email
         logicalType: string
         description: Email the customer gave the partner. Any letter case.
         required: true
         classification: restricted
         tags: [pii]
+        logicalTypeOptions:
+          minLength: 1
+          pattern: '^\s*[^\s@]+@[^\s@]+\.[^\s@]+\s*$'
       - name: city
         logicalType: string
         description: Delivery city in English.
         required: true
-        classification: internal
+        classification: confidential
+        logicalTypeOptions:
+          minLength: 1
       - name: amount
         logicalType: number
+        physicalType: DECIMAL(12,2)
         description: Order value in rupees, tax included.
         required: true
         classification: confidential
         logicalTypeOptions:
           minimum: 0
+          maximum: 9999999999.99
       - name: order_ts
         logicalType: timestamp
         description: When the order was placed, ISO 8601 with an offset.
         required: true
-        classification: internal
+        classification: confidential
 
 slaProperties:
   - property: freshness

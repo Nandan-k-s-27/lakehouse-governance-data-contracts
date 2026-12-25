@@ -8,7 +8,9 @@ RETURN CASE
 CREATE OR REPLACE FUNCTION ${catalog}.governance.clear_or_tail(value STRING, keep INT) RETURNS STRING
 RETURN CASE
   WHEN is_account_group_member('fraud_investigators') OR is_account_group_member('governance_pipeline') THEN value
-  WHEN value IS NULL THEN NULL ELSE concat('******', right(value, keep)) END;
+  WHEN value IS NULL THEN NULL
+  WHEN keep <= 0 OR length(value) <= keep * 2 THEN '******'
+  ELSE concat('******', right(value, keep)) END;
 
 CREATE OR REPLACE FUNCTION ${catalog}.governance.clear_or_no_date(value DATE) RETURNS DATE
 RETURN CASE
@@ -16,4 +18,7 @@ RETURN CASE
   ELSE CAST(NULL AS DATE) END;
 
 CREATE OR REPLACE FUNCTION ${catalog}.governance.south_only(region STRING) RETURNS BOOLEAN
-RETURN CASE WHEN is_account_group_member('south_analysts') THEN region = 'SOUTH' ELSE TRUE END;
+RETURN CASE
+  WHEN is_account_group_member('south_analysts') THEN region = 'SOUTH'
+  WHEN is_account_group_member('fraud_investigators') OR is_account_group_member('governance_pipeline') THEN TRUE
+  ELSE FALSE END;

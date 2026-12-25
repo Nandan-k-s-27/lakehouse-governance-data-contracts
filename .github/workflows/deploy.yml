@@ -1,5 +1,6 @@
 name: deploy
-# Started by hand. The `production` environment should require a reviewer.
+# Started by hand from `main` against a workspace with seeded data.
+# Configure the `production` GitHub Environment with a required reviewer and restrict it to `main`.
 on:
   workflow_dispatch:
 
@@ -19,16 +20,24 @@ jobs:
       DATABRICKS_HOST: ${{ vars.DATABRICKS_HOST }}
       BUNDLE_VAR_alert_email: ${{ vars.ALERT_EMAIL }}
       BUNDLE_VAR_pipeline_principal: ${{ vars.PIPELINE_CLIENT_ID }}
+      BUNDLE_VAR_catalog: ${{ vars.CATALOG || 'lake' }}
+      BUNDLE_VAR_policy_mode: ${{ vars.POLICY_MODE || 'abac' }}
+      LAKEGOV_CATALOG: ${{ vars.CATALOG || 'lake' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - uses: databricks/setup-cli@29d6ef6fff8633171b332ddf59dcf0989cb3c42f # v1.33.0
       - run: uv sync --locked --extra deploy
+      - name: Generated SQL matches the labels
+        run: uv run lakegov render-tags --check
       - name: Deploy, then apply tags, policies and grants
         env:
           DATABRICKS_CLIENT_ID: ${{ vars.PIPELINE_CLIENT_ID }}
           DATABRICKS_CLIENT_SECRET: ${{ secrets.PIPELINE_CLIENT_SECRET }}
         run: |
+          rm -rf dist
           databricks bundle deploy --target prod
           databricks bundle run deploy_governance --target prod
       - name: Test access as each persona

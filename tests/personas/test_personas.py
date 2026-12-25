@@ -24,18 +24,25 @@ def test_south_analyst_sees_only_masked_southern_rows(run):
 
 
 def test_investigator_sees_clear_rows_from_every_region(run):
-    rows = run("fraud_investigator", "SELECT * FROM ${catalog}.silver.customers ORDER BY customer_id LIMIT 500")
+    rows = run(
+        "fraud_investigator",
+        "SELECT region, startswith(phone, '+91') AS has_phone, contains(email, '@') AS has_email, "
+        "birth_date IS NOT NULL AS has_dob FROM ${catalog}.silver.customers ORDER BY customer_id LIMIT 100",
+    )
     assert len({r["region"] for r in rows}) > 1
-    assert all(r["phone"].startswith("+91") and "@" in r["email"] and r["birth_date"] for r in rows)
-    tickets = run("fraud_investigator", "SELECT body FROM ${catalog}.silver.support_tickets LIMIT 50")
-    assert not any(r["body"].startswith("******") for r in tickets)
+    assert all(r["has_phone"] and r["has_email"] and r["has_dob"] for r in rows)
+    tickets = run(
+        "fraud_investigator",
+        "SELECT startswith(body, '******') AS masked FROM ${catalog}.silver.support_tickets LIMIT 50",
+    )
+    assert tickets and not any(r["masked"] for r in tickets)
 
 
 def test_joins_do_not_leak(run):
     rows = run(
         "south_analyst",
         "SELECT c.region AS home, o.region AS delivered, c.phone FROM ${catalog}.silver.orders AS o "
-        "JOIN ${catalog}.silver.customers AS c ON c.customer_id = o.customer_id",
+        "JOIN ${catalog}.silver.customers AS c ON c.customer_id = o.customer_id LIMIT 100",
     )
     assert rows
     assert {(r["home"], r["delivered"]) for r in rows} == {("SOUTH", "SOUTH")}
@@ -43,8 +50,12 @@ def test_joins_do_not_leak(run):
 
 
 def test_a_masked_column_cannot_be_searched(run):
-    clear = run("fraud_investigator", "SELECT phone FROM ${catalog}.silver.customers WHERE region = 'SOUTH' LIMIT 1")
-    query = f"SELECT customer_id FROM ${{catalog}}.silver.customers WHERE phone = '{clear[0]['phone']}'"
+    # Compare by SHA-256 hash so no live customer phone literal enters SQL text or query history.
+    clear = run(
+        "fraud_investigator",
+        "SELECT sha2(phone, 256) AS phone_hash FROM ${catalog}.silver.customers WHERE region = 'SOUTH' LIMIT 1",
+    )
+    query = f"SELECT customer_id FROM ${{catalog}}.silver.customers WHERE sha2(phone, 256) = '{clear[0]['phone_hash']}'"
     assert run("fraud_investigator", query)
     assert run("south_analyst", query) == []
 

@@ -51,3 +51,15 @@ It refuses anything it does not understand. What it cannot show:
   partner files, not very large ones.
 - **A partner can send an erased person's order again.** It would be loaded as a new order. Tell the partner
   when a request is completed.
+- **No cross-job lock.** `max_concurrent_runs: 1` applies per job, not across hourly `pipeline`, daily
+  `erasure` and weekly `retention`. Schedule offsets (`:10` hourly, `02:30` daily, `03:30` Sunday) reduce
+  overlap operationally; a shared lock or serialized DAG is recommended before production scale.
+- **UTC business dates vs `Asia/Kolkata` cron schedule.** Spark sessions and `engine.now()` run in UTC, while
+  job schedules fire in `Asia/Kolkata` (`+05:30`), so `order_date`, `due_date` and `hold_until` follow UTC
+  rather than IST midnight.
+- **Order region scoping is an open policy decision.** `silver.orders.region` (and `gold.fact_orders`) currently
+  uses the delivery city (`o.city`), while `silver.customers` and `silver.support_tickets` use the customer's
+  home region. Confirm home-vs-delivery entitlement before production use.
+- **Delta log retention.** Tables set `delta.logRetentionDuration = 'interval 30 days'`, keeping transaction
+  log metadata for 30 days even though purged data files are removed after the 7-day
+  `delta.deletedFileRetentionDuration` window.

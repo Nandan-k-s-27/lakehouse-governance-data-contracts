@@ -8,7 +8,7 @@ Nothing here has been run in a workspace yet. Check the first table before anyth
 |---|---|---|
 | Governed tags | `CREATE GOVERNED TAG day_one VALUES ('x')`, then `DROP GOVERNED TAG day_one` | Set `policy_mode` to `manual` |
 | System tables | `SELECT 1 FROM system.access.table_lineage LIMIT 1` | Use the Lineage tab in Catalog Explorer |
-| Time travel on tables with policies | `SELECT 1 FROM … VERSION AS OF 0` as the pipeline identity, after deploying | Switch on the beta "Time Travel on UC Managed Tables with Attribute-Based Access Controls" (it also needs catalog commits and column mapping on the tables). Without it, `verify` reports `NOT_CHECKABLE` |
+| Time travel on tables with policies | `SELECT 1 FROM … VERSION AS OF 0` as the pipeline identity, after deploying | Switch on the beta "Time Travel on UC Managed Tables with Attribute-Based Access Controls", which also requires `delta.columnMapping.mode = 'name'` and catalog-managed commits on the tables (not yet added to `02_tables.sql`). Check on day one before prod; without them, `verify` reports `NOT_CHECKABLE` |
 
 `manual` mode gives the same access results. The one loss is proof: Databricks does not allow time travel on
 tables with an attached filter or mask, so `verify` will not mark a request as verified.
@@ -36,7 +36,10 @@ tables with an attached filter or mask, so `verify` will not mark a request as v
    uv run pytest tests/personas/test_personas.py
    ```
 
-`.github/workflows/deploy.yml` does steps 3 and 5. Put the secrets in the `production` environment.
+`.github/workflows/deploy.yml` does steps 3 and 5. Run it from `main` against a workspace with seeded data
+(step 4), configure the `production` environment with a required reviewer and secrets, and set `LAKEGOV_CATALOG`
+to match `BUNDLE_VAR_catalog` (the workflow derives both from `vars.CATALOG`, defaulting to `lake`, and passes
+`BUNDLE_VAR_policy_mode` from `vars.POLICY_MODE`, defaulting to `abac`).
 
 ## Compare the scanner
 
