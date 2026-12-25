@@ -11,10 +11,16 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
 import yaml
+
+TIMESTAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:[Zz]|[+-]\d{2}:\d{2})$")
+DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+DECIMAL_TYPE_RE = re.compile(r"^decimal\(\s*(\d+)\s*,\s*(\d+)\s*\)$", re.IGNORECASE)
+MAX_FUTURE_SKEW = timedelta(minutes=5)
 
 
 def _is_number(value: Any) -> bool:
@@ -22,17 +28,33 @@ def _is_number(value: Any) -> bool:
 
 
 def _is_timestamp(value: Any) -> bool:
+    if not isinstance(value, str) or not TIMESTAMP_RE.fullmatch(value):
+        return False
     try:
-        return isinstance(value, str) and datetime.fromisoformat(value).tzinfo is not None
+        return datetime.fromisoformat(value).tzinfo is not None
     except ValueError:
         return False
 
 
 def _is_date(value: Any) -> bool:
+    if not isinstance(value, str) or not DATE_RE.fullmatch(value):
+        return False
     try:
-        return isinstance(value, str) and bool(date.fromisoformat(value))
+        date.fromisoformat(value)
+        return True
     except ValueError:
         return False
+
+
+def _decimal_scale_ok(value: int | float, precision: int, scale: int) -> bool:
+    try:
+        parsed = Decimal(str(value))
+    except InvalidOperation:
+        return False
+    exponent = parsed.as_tuple().exponent
+    if not isinstance(exponent, int) or exponent < -scale:
+        return False
+    return abs(parsed) < Decimal(10) ** (precision - scale)
 
 
 TYPES: dict[str, Callable[[Any], bool]] = {
@@ -57,6 +79,78 @@ class ContractError(ValueError):
     """The contract itself cannot be enforced."""
 
 
+def _validate_property(prop: Any) -> None:
+    if not isinstance(prop, dict):
+        raise ContractError("each property must be a mapping")
+    name = prop.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise ContractError("property must have a non-empty string name")
+    logical_type = prop.get("logicalType")
+    # A rule this module does not know would otherwise be skipped without anyone noticing.
+    if logical_type not in TYPES:
+        raise ContractError(f"{name}: type {logical_type} is not enforced")
+    if "logicalTypeOptions" in prop:
+        options = prop["logicalTypeOptions"]
+        if not isinstance(options, dict):
+            raise ContractError(f"{name}: logicalTypeOptions must be a mapping")
+        if unknown := set(options) - set(OPTIONS):
+            raise ContractError(f"{name}: options {sorted(unknown)} are not enforced")
+        _validate_options(name, logical_type, options)
+    if (physical := prop.get("physicalType")) is not None:
+        if not isinstance(physical, str):
+            raise ContractError(f"{name}: physicalType must be a string")
+        if match := DECIMAL_TYPE_RE.fullmatch(physical.strip()):
+            precision, scale = int(match.group(1)), int(match.group(2))
+            if precision <= 0 or scale < 0 or scale > precision:
+                raise ContractError(f"{name}: invalid decimal precision/scale {physical!r}")
+
+
+def _validate_options(name: str, logical_type: str, options: dict[str, Any]) -> None:
+    for option, limit in options.items():
+        if option in ("minimum", "maximum"):
+            if logical_type not in ("number", "integer") or not _is_number(limit):
+                raise ContractError(f"{name}: option {option} requires a finite number on numeric fields")
+        elif option in ("minLength", "maxLength"):
+            if logical_type != "string" or not isinstance(limit, int) or isinstance(limit, bool) or limit < 0:
+                raise ContractError(f"{name}: option {option} requires a non-negative integer on string fields")
+        elif option == "pattern":
+            if logical_type != "string" or not isinstance(limit, str):
+                raise ContractError(f"{name}: option pattern requires a string regex on string fields")
+            try:
+                re.compile(limit)
+            except re.error as exc:
+                raise ContractError(f"{name}: invalid regex pattern: {exc}") from exc
+    if "minimum" in options and "maximum" in options and options["minimum"] > options["maximum"]:
+        raise ContractError(f"{name}: minimum exceeds maximum")
+    if "minLength" in options and "maxLength" in options and options["minLength"] > options["maxLength"]:
+        raise ContractError(f"{name}: minLength exceeds maxLength")
+
+
+def _parse_freshness(document: dict[str, Any], properties: list[dict[str, Any]]) -> tuple[timedelta | None, str | None]:
+    sla_props = document.get("slaProperties", [])
+    if not isinstance(sla_props, list):
+        raise ContractError("slaProperties must be a list")
+    freshness = next((s for s in sla_props if isinstance(s, dict) and s.get("property") == "freshness"), None)
+    if freshness is None:
+        return None, None
+    unit = freshness.get("unit")
+    if unit not in UNITS:
+        raise ContractError(f"freshness unit {unit!r} is not supported")
+    value = freshness.get("value")
+    if not _is_number(value) or value < 0:
+        raise ContractError("freshness value must be a non-negative finite number")
+    element = freshness.get("element")
+    if not isinstance(element, str) or not element.strip():
+        raise ContractError("freshness element must be a non-empty string")
+    column = element.split(".")[-1]
+    prop_map = {p["name"]: p for p in properties}
+    if column not in prop_map:
+        raise ContractError(f"freshness element {column!r} is not in schema")
+    if prop_map[column]["logicalType"] != "timestamp":
+        raise ContractError(f"freshness element {column!r} must have logicalType timestamp")
+    return timedelta(**{UNITS[unit]: value}), column
+
+
 @dataclass(frozen=True)
 class Contract:
     version: str
@@ -67,23 +161,33 @@ class Contract:
 
     @classmethod
     def load(cls, path: Path, table: str = "orders") -> Contract:
-        document = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
-        schema = next((s for s in document["schema"] if s["name"] == table), None)
+        try:
+            document = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+        except yaml.YAMLError as exc:
+            raise ContractError(f"{path}: invalid YAML: {exc}") from exc
+        if not isinstance(document, dict):
+            raise ContractError(f"{path}: contract document must be a mapping")
+        version = document.get("version")
+        if not isinstance(version, str) or not version.strip():
+            raise ContractError(f"{path}: version must be a non-empty string")
+        schemas = document.get("schema")
+        if not isinstance(schemas, list):
+            raise ContractError(f"{path}: schema must be a list")
+        schema = next((s for s in schemas if isinstance(s, dict) and s.get("name") == table), None)
         if schema is None:
             raise ContractError(f"{path} has no schema called {table}")
-        for prop in schema["properties"]:
-            # A rule this module does not know would otherwise be skipped without anyone noticing.
-            if prop["logicalType"] not in TYPES:
-                raise ContractError(f"{prop['name']}: type {prop['logicalType']} is not enforced")
-            if unknown := set(prop.get("logicalTypeOptions", {})) - set(OPTIONS):
-                raise ContractError(f"{prop['name']}: options {sorted(unknown)} are not enforced")
-        freshness = next((s for s in document.get("slaProperties", []) if s["property"] == "freshness"), None)
+        properties = schema.get("properties")
+        if not isinstance(properties, list):
+            raise ContractError(f"{path}: schema {table} properties must be a list")
+        for prop in properties:
+            _validate_property(prop)
+        freshness, freshness_column = _parse_freshness(document, properties)
         return cls(
-            version=document["version"],
-            properties=schema["properties"],
-            freshness=timedelta(**{UNITS[freshness["unit"]]: freshness["value"]}) if freshness else None,
-            freshness_column=freshness["element"].split(".")[-1] if freshness else None,
-            unique=[p["name"] for p in schema["properties"] if p.get("unique")],
+            version=version,
+            properties=properties,
+            freshness=freshness,
+            freshness_column=freshness_column,
+            unique=[p["name"] for p in properties if p.get("unique")],
         )
 
     def violations(self, record: Any) -> list[str]:
@@ -93,19 +197,33 @@ class Contract:
         found = []
         for prop in self.properties:
             name, value = prop["name"], record.get(prop["name"])
+            logical_type = prop["logicalType"]
             if value is None:
                 if prop.get("required"):
                     found.append(f"{name}: required")
-            elif not TYPES[prop["logicalType"]](value):
-                found.append(f"{name}: not a {prop['logicalType']}")
+            elif not TYPES[logical_type](value):
+                found.append(f"{name}: not a {logical_type}")
+            elif logical_type == "string" and prop.get("required") and not value.strip():
+                found.append(f"{name}: blank")
             else:
                 options = prop.get("logicalTypeOptions", {})
                 found += [f"{name}: breaks {o}" for o, limit in options.items() if not OPTIONS[o](value, limit)]
+                physical = prop.get("physicalType")
+                if (
+                    logical_type == "number"
+                    and isinstance(physical, str)
+                    and (match := DECIMAL_TYPE_RE.fullmatch(physical.strip()))
+                    and not _decimal_scale_ok(value, int(match.group(1)), int(match.group(2)))
+                ):
+                    found.append(f"{name}: breaks decimal precision/scale")
         return found
 
     def is_fresh(self, records: list[dict[str, Any]], received_at: datetime) -> bool | None:
         """Whether the newest accepted record is recent enough. None when there is nothing to judge."""
         if not self.freshness or not records:
             return None
-        newest = max(datetime.fromisoformat(r[self.freshness_column]) for r in records)
-        return received_at - newest <= self.freshness
+        max_allowed = received_at + MAX_FUTURE_SKEW
+        eligible = [ts for r in records if (ts := datetime.fromisoformat(r[self.freshness_column])) <= max_allowed]
+        if not eligible:
+            return False
+        return received_at - max(eligible) <= self.freshness

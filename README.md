@@ -40,9 +40,11 @@ The reasons behind it are in [architecture](docs/architecture.md). The rules in 
 You need [uv](https://docs.astral.sh/uv/) and Git. No cloud account, no Docker.
 
 ```bash
-uv sync --extra deploy
+uv sync
 uv run python -m local_uc demo
 ```
+
+Add `--extra deploy` only when running the live Databricks persona tests (`tests/personas/conftest.py`).
 
 The demo runs one query as three people, erases a customer who once changed their email, shows that an old
 table version still has them, then moves the clock eight days and proves they are gone.
@@ -77,7 +79,7 @@ uv run pytest tests/personas             # or one control at a time
 ```
 
 To see the contract gate work, rename `city` in `contracts/orders.odcs.yaml` on a branch and run
-`uv run python scripts/contract_gate.py main`.
+`uv run python scripts/contract_gate.py origin/main`.
 
 ## What was measured
 

@@ -99,9 +99,10 @@ class World:
 
     def orders(self, count: int, now: datetime) -> list[dict]:
         rows = []
+        pool = list(self.customers.values())
         for _ in range(count):
             self._orders += 1
-            customer = self.random.choice(list(self.customers.values()))
+            customer = self.random.choice(pool)
             email = customer["email"]
             if self.random.random() < 0.05:
                 email = f"guest{self._orders}@example.org"  # bought from the partner, never signed up with us
@@ -121,8 +122,9 @@ class World:
 
     def tickets(self, count: int, now: datetime) -> list[dict]:
         rows = []
+        pool = list(self.customers.values())
         for number in range(1, count + 1):
-            customer = self.random.choice(list(self.customers.values()))
+            customer = self.random.choice(pool)
             ticket_id = f"T-{number:06d}"
             template = self.random.choice(TICKETS)
             values = {}
@@ -179,6 +181,8 @@ def drift(rows: list[dict], kind: str) -> list[dict]:
 
 def spoil(rows: list[dict]) -> list[dict]:
     """A few broken rows of the kind that turn up in any feed."""
+    if len(rows) < 3:
+        return []
     broken = [dict(r) for r in rows[:3]]
     broken[0]["order_id"], broken[0]["amount"] = "P-BAD-1", -50
     broken[1]["order_id"], broken[1]["city"] = "P-BAD-2", None

@@ -60,8 +60,9 @@ def erase(lake: Lake, customer_id: int) -> str:
     return request_id
 
 
-def verify(lake: Lake) -> None:
-    for request_id, result in erasure.verify_all(lake).items():
+def verify(lake: Lake) -> bool:
+    results = erasure.verify_all(lake)
+    for request_id, result in results.items():
         print(request_id, result)
     show(
         lake.sql(
@@ -69,6 +70,7 @@ def verify(lake: Lake) -> None:
             "WHERE phase = 'VERIFY' ORDER BY recorded_at, object_name"
         )
     )
+    return "FAILED" not in results.values()
 
 
 def demo(lake: Lake) -> None:
@@ -79,6 +81,8 @@ def demo(lake: Lake) -> None:
         "SELECT customer_id FROM ${catalog}.silver.customers WHERE email LIKE 'new.%') "
         "GROUP BY customer_id ORDER BY COUNT(*) DESC, customer_id LIMIT 1"
     )
+    if not row:
+        raise ValueError("No customer with a changed email (new.%) found in silver.orders.")
     customer_id = row[0]["customer_id"]
     person = erasure.find_identifiers(lake, customer_id)
     print(f"\n2. Erase customer {customer_id}, who once used another email. Traces before:")
@@ -95,7 +99,8 @@ def demo(lake: Lake) -> None:
 
 
 def main() -> None:
-    sys.stdout.reconfigure(encoding="utf-8")
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(message)s")
     top = argparse.ArgumentParser(prog="python -m local_uc", description=__doc__)
     commands = top.add_subparsers(dest="command", required=True)
@@ -113,31 +118,35 @@ def main() -> None:
     args = top.parse_args()
 
     if args.command == "up" or (args.command == "demo" and not DATA.exists()):
-        shutil.rmtree(DATA, ignore_errors=True)
-        build(DATA, getattr(args, "mode", "abac"))
+        if DATA.exists():
+            shutil.rmtree(DATA)
+        built_lake, _ = build(DATA, getattr(args, "mode", "abac"))
+        built_lake.close()
         print(f"Built {DATA.relative_to(ROOT)}\n")
         if args.command == "up":
             return
     if not DATA.exists():
         top.exit(1, "Run `python -m local_uc up` first.\n")
-    lake = Lake(DATA)
     try:
-        if args.command == "demo":
-            demo(lake)
-        elif args.command == "query":
-            show(lake.sql_as(args.user, args.sql))
-        elif args.command == "compare":
-            compare(lake, args.sql)
-        elif args.command == "file":
-            show(lake.sql(args.path.read_text(encoding="utf-8")))
-        elif args.command == "erase":
-            print(erase(lake, args.customer_id))
-        elif args.command == "advance":
-            lake.advance(args.days)
-            print(f"It is now {lake.now():%Y-%m-%d} in this lake")
-        elif args.command == "verify":
-            verify(lake)
-    except (LakeError, erasure.ErasureBlocked) as error:
+        with Lake(DATA) as lake:
+            if args.command == "demo":
+                demo(lake)
+            elif args.command == "query":
+                show(lake.sql_as(args.user, args.sql))
+            elif args.command == "compare":
+                compare(lake, args.sql)
+            elif args.command == "file":
+                show(lake.sql(args.path.read_text(encoding="utf-8")))
+            elif args.command == "erase":
+                print(erase(lake, args.customer_id))
+            elif args.command == "advance":
+                if args.days < 0:
+                    raise ValueError("Days must be non-negative.")
+                lake.advance(args.days)
+                print(f"It is now {lake.now():%Y-%m-%d} in this lake")
+            elif args.command == "verify" and not verify(lake):
+                top.exit(1)
+    except (LakeError, erasure.ErasureBlocked, LookupError, ValueError, FileNotFoundError) as error:
         top.exit(1, f"{error}\n")
 
 

@@ -4,7 +4,9 @@
 
 **What we hold and why.** We hold customers' names, contact details, birth dates and addresses, their orders,
 what they agreed to, and the messages they send to support. We use them to deliver orders, answer questions and
-stop fraud. We do not use data that partners send us for marketing. We never collect Aadhaar numbers.
+stop fraud. We do not use data that partners send us for marketing. We never ask for or store Aadhaar numbers in
+our customer records; automated scrubbing still redacts any Aadhaar-like number someone types into a support
+message as defense in depth.
 
 **The four levels.**
 
@@ -15,9 +17,12 @@ stop fraud. We do not use data that partners send us for marketing. We never col
 | Confidential | Needs a business reason | What one customer spent |
 | Restricted | Personal data | Email, phone, birth date |
 
-**Who can see personal data, and who approves it.** By default, nobody. Analysts see their own region, with
-names, contact details and birth dates hidden. Fraud investigators see everything, because they must contact
-people. The data protection owner approves each new investigator and reviews the list every three months.
+**Who can see personal data, and who approves it.** By default, nobody. South analysts (`south_analysts`) see
+only the South region, with names, addresses, birth dates and raw support messages (`body`) hidden, emails reduced
+to the last 4 characters, and phone numbers reduced to the last 2 digits; any group without an explicit region
+policy sees no rows. Fraud investigators see unmasked Silver and Gold tables across every region (not landing,
+Bronze, quarantine or governance tables), because they must contact people. The data protection owner approves
+each new investigator and reviews the list every three months.
 
 **How long we keep it.**
 
@@ -29,7 +34,9 @@ people. The data protection owner approves each new investigator and reviews the
 | Support messages | 2 years |
 | Customers, orders and agreements | As long as someone is a customer, or until they ask us to delete them |
 
-If a court or regulator tells us to keep something, routine deletion stops until they release it.
+If a court or regulator tells us to keep something, routine deletion stops until they release it. Table history
+metadata (without personal values) is kept for 30 days (`delta.logRetentionDuration`), and weekly retention
+cleanup can trail the 30-day and 400-day cutoffs above by up to 7 days.
 
 **How a person asks for deletion.** They write to support, who open a request. We delete their data from every
 place we keep it. Hidden older copies expire seven days later, and we then check that nothing is left. We aim to

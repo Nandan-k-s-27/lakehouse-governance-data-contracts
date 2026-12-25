@@ -72,3 +72,12 @@ TO `south_analysts`
 FOR TABLES
 MATCH COLUMNS has_tag_value('geo_scope', 'region') AS region
 USING COLUMNS (region);
+
+CREATE OR REPLACE POLICY deny_other_regions
+ON CATALOG ${catalog}
+COMMENT 'Any group without an explicit region policy sees no rows'
+ROW FILTER ${catalog}.governance.always_false
+TO `account users` EXCEPT `south_analysts`, `fraud_investigators`, `governance_pipeline`
+FOR TABLES
+MATCH COLUMNS has_tag_value('geo_scope', 'region') AS region
+USING COLUMNS (region);

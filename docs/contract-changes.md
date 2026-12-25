@@ -12,4 +12,5 @@
 3. After that date, remove version 1. The gate will refuse, which is intended: the contract owner merges it with
    an administrator's approval.
 
-The gate is `scripts/contract_gate.py`. Make `contract-gate` a required check on `main`.
+The gate is `scripts/contract_gate.py` (run locally as `uv run python scripts/contract_gate.py origin/main`).
+Make `contract-gate` a required check on `main`.

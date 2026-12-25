@@ -1,6 +1,8 @@
 """When a request may run, and when it is late."""
 
 import json
+import os
+from datetime import UTC, date, datetime, timedelta
 
 import pytest
 
@@ -108,9 +110,208 @@ def test_retention_removes_only_what_has_expired(lake):
     assert not list(lake.volume("landing", "files").glob("*/*.jsonl"))
 
 
-def test_a_legal_hold_pauses_retention(lake):
+def test_a_legal_hold_pauses_retention(lake, monkeypatch):
+    # Delete a row before applying the hold so pre-delete version 0 would expire if VACUUM ran.
+    lake.sql("DELETE FROM ${catalog}.quarantine.rejected_records WHERE record_id IS NOT NULL")
     request_id = erasure.request_erasure(lake, Asha.customer_id)
-    lake.advance(31)
     erasure.set_hold(lake, request_id, "2099-01-01")
+    lake.advance(31)
+    vacuums: list[str] = []
+    monkeypatch.setattr(retention, "vacuum", lambda _eng, table: vacuums.append(table))
     assert retention.apply_retention(lake, GOVERNANCE) == {}
-    assert lake.sql("SELECT COUNT(*) AS n FROM ${catalog}.quarantine.rejected_records")[0]["n"] > 0
+    assert vacuums == []
+    assert lake.sql("SELECT COUNT(*) AS n FROM ${catalog}.quarantine.rejected_records VERSION AS OF 1")[0]["n"] > 0
+
+
+def test_request_erasure_validates_inputs_and_blocks_duplicates(lake):
+    for bad_id in (0, -5, True):
+        with pytest.raises(ValueError, match="positive integer"):
+            erasure.request_erasure(lake, bad_id)
+    for bad_requester in ("", "   "):
+        with pytest.raises(ValueError, match="requester"):
+            erasure.request_erasure(lake, Asha.customer_id, requester=bad_requester)
+    first = erasure.request_erasure(lake, Asha.customer_id)
+    with pytest.raises(erasure.ErasureBlocked, match=first):
+        erasure.request_erasure(lake, Asha.customer_id)
+    erasure.erase(lake, first)
+    with pytest.raises(erasure.ErasureBlocked, match="ERASED"):
+        erasure.request_erasure(lake, Asha.customer_id)
+
+
+def test_record_notice_and_set_hold_guards(lake):
+    with pytest.raises(LookupError):
+        erasure.record_notice(lake, "DR-000000000000")
+    with pytest.raises(LookupError):
+        erasure.set_hold(lake, "DR-000000000000", "2099-01-01")
+
+    req_id = erasure.request_erasure(lake, Asha.customer_id)
+    with pytest.raises(erasure.ErasureBlocked, match="APPROVED"):
+        erasure.record_notice(lake, req_id)
+
+    erasure.set_hold(lake, req_id, "2026-12-26T01:00:00+05:30")
+    assert erasure.get_request(lake, req_id)["hold_until"] == date(2026, 12, 25)
+    for blank in ("", "   "):
+        with pytest.raises(ValueError):
+            erasure.set_hold(lake, req_id, blank)
+    assert erasure.get_request(lake, req_id)["hold_until"] == date(2026, 12, 25)
+    erasure.set_hold(lake, req_id, None)
+    assert erasure.get_request(lake, req_id)["hold_until"] is None
+
+    erasure.erase(lake, req_id)
+    lake.advance(8)
+    assert erasure.verify(lake, req_id) is True
+    with pytest.raises(erasure.ErasureBlocked, match="VERIFIED"):
+        erasure.set_hold(lake, req_id, "2099-01-01")
+
+
+def test_shared_identifier_checks_bronze_landing_padding_and_dual_requests(lake):
+    # Padded shared email in silver.customers blocks erasure.
+    lake.sql(
+        f"UPDATE ${{catalog}}.silver.customers SET email = '  {Asha.old_email.upper()}  ' "
+        f"WHERE customer_id = {Asha.relative_id}"
+    )
+    req_asha = erasure.request_erasure(lake, Asha.customer_id)
+    with pytest.raises(erasure.ErasureBlocked, match="shared with another customer"):
+        erasure.erase(lake, req_asha)
+
+    # Restore silver; shared email only in bronze.customers_raw still blocks.
+    lake.sql(
+        f"UPDATE ${{catalog}}.silver.customers SET email = 'ravi.other@example.com' "
+        f"WHERE customer_id = {Asha.relative_id}"
+    )
+    lake.view(
+        "share_b",
+        "record_id STRING, payload STRING, source_file STRING, ingested_at TIMESTAMP",
+        [
+            (
+                "share-b",
+                json.dumps({"customer_id": Asha.relative_id, "email": Asha.old_email}),
+                "customers/s.jsonl",
+                lake.now(),
+            )
+        ],
+    )
+    lake.sql("INSERT INTO ${catalog}.bronze.customers_raw SELECT * FROM share_b")
+    with pytest.raises(erasure.ErasureBlocked, match="shared with another customer"):
+        erasure.erase(lake, req_asha)
+
+    # Clear bronze; shared email only in landing/customers still blocks.
+    lake.sql("DELETE FROM ${catalog}.bronze.customers_raw WHERE record_id = 'share-b'")
+    landing_share = lake.volume("landing", "files") / "customers" / "customers_share.jsonl"
+    landing_share.write_text(
+        json.dumps({"customer_id": Asha.relative_id, "email": Asha.old_email}) + "\n", encoding="utf-8"
+    )
+    with pytest.raises(erasure.ErasureBlocked, match="shared with another customer"):
+        erasure.erase(lake, req_asha)
+
+    # If the other customer is held, erasure stays blocked.
+    req_ravi = erasure.request_erasure(lake, Asha.relative_id)
+    erasure.set_hold(lake, req_ravi, "2099-01-01")
+    with pytest.raises(erasure.ErasureBlocked, match="shared with another customer"):
+        erasure.erase(lake, req_asha)
+
+    # Once both requests are unheld APPROVED, they do not deadlock each other.
+    erasure.set_hold(lake, req_ravi, None)
+    assert erasure.erase_all(lake) == {req_asha: "DONE", req_ravi: "DONE"}
+
+
+def test_erasing_one_of_two_sharers_keeps_the_identifiers_of_the_other(lake):
+    lake.sql(
+        f"UPDATE ${{catalog}}.silver.customers SET email = '{Asha.old_email}' WHERE customer_id = {Asha.relative_id}"
+    )
+    first = erasure.request_erasure(lake, Asha.customer_id)
+    other = erasure.request_erasure(lake, Asha.relative_id)
+    before = erasure.find_identifiers(lake, Asha.relative_id)
+
+    erasure.erase(lake, first)
+
+    saved = erasure.load_subject(lake, other)
+    assert Asha.old_email in saved.emails
+    assert before.emails <= saved.emails and before.phones <= saved.phones
+    assert erasure.get_request(lake, other)["status"] == "APPROVED"
+
+
+def test_ten_digit_customer_id_does_not_collide_with_phone(lake):
+    subject = Subject(int(Asha.phone), frozenset(), frozenset())
+    erasure._publish_keys(lake, subject)
+    erasure._refuse_shared_identifiers(lake, subject)
+
+
+@pytest.mark.parametrize(
+    "phone_text",
+    [
+        "00919812345670",
+        "98123/45670",
+        "98123\u201345670",
+        "98123\u201445670",
+        "98123\u200b45670",
+        "(+91)-98123-45670",
+        "091-9812345670",
+    ],
+)
+def test_subject_phone_formats_match_and_scrub(phone_text):
+    assert erasure._phone_key(phone_text) == "9812345670"
+    assert SUBJECT.is_mentioned(f"Call {phone_text} now")
+    assert SUBJECT.scrub(f"Call {phone_text} now") == "Call [erased] now"
+
+
+@pytest.mark.parametrize(
+    "not_phone",
+    ["+1-981-234-5670", "+44 9812345670", "1700000000123", "2026122510"],
+)
+def test_phone_key_rejects_foreign_and_non_phone_digits(not_phone):
+    assert erasure._phone_key(not_phone) is None
+
+
+def test_subject_email_lookahead_and_nested_ownership_and_utf8():
+    assert SUBJECT.scrub("Write to a.b@example.com.in please") == "Write to a.b@example.com.in please"
+    assert SUBJECT.scrub("Write to a.b@example.com.") == "Write to [erased]."
+    # Third-party ticket whose body is solely subject's phone is scrubbed, not deleted.
+    ticket = json.dumps({"customer_id": 999, "body": "9812345670"})
+    assert json.loads(SUBJECT.triage(ticket)) == {"customer_id": 999, "body": "[erased]"}
+    # Nested object ownership deletes the record.
+    nested = json.dumps({"customer_id": 999, "meta": {"email": "a.b@example.com"}})
+    assert SUBJECT.triage(nested) is None
+    # Dict keys containing PII are scrubbed, and non-ASCII text stays literal UTF-8.
+    keyed = json.dumps({"customer_id": 999, "a.b@example.com": "café"}, ensure_ascii=False)
+    after = SUBJECT.triage(keyed)
+    assert after is not None and "\\u00e9" not in after
+    assert json.loads(after) == {"customer_id": 999, "[erased]": "café"}
+
+
+def test_retention_validation_orphans_tmp_and_path_traversal(lake, tmp_path):
+    bad_dir = tmp_path / "bad_rules"
+    bad_dir.mkdir()
+    (bad_dir / "retention.yml").write_text("landing_files: 0\ntables: {}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="landing_files"):
+        retention.apply_retention(lake, bad_dir)
+    (bad_dir / "retention.yml").write_text(
+        "landing_files: 30\ntables:\n  evil.table: {column: ts, days: 10}\n", encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="unknown table"):
+        retention.apply_retention(lake, bad_dir)
+
+    landing = lake.volume("landing", "files")
+    orphan = landing / "orders" / "orphan.jsonl"
+    orphan.write_text("{}\n", encoding="utf-8")
+    stale_tmp = landing / "orders" / "stale.tmp"
+    stale_tmp.write_text("old", encoding="utf-8")
+    active_tmp = landing / "orders" / "active.tmp"
+    active_tmp.write_text("new", encoding="utf-8")
+    old_ts = (datetime.now(UTC) - timedelta(days=40)).timestamp()
+    os.utime(orphan, (old_ts, old_ts))
+    os.utime(stale_tmp, (old_ts, old_ts))
+
+    outside = lake.root / "outside.txt"
+    outside.write_text("keep", encoding="utf-8")
+    lake.sql(
+        "INSERT INTO ${catalog}.governance.ingestion_log "
+        "VALUES ('../../outside.txt', 'orders', 0, 0, 'OK', true, TIMESTAMP '2020-01-01 00:00:00')"
+    )
+
+    removed = retention.apply_retention(lake, GOVERNANCE)
+    assert removed["landing files"] == 2
+    assert not orphan.exists()
+    assert not stale_tmp.exists()
+    assert active_tmp.exists()
+    assert outside.exists()

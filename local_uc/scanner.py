@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from functools import cache
 
 from lakegov.governance import Labels
+from lakegov.redact import MIN_SCORE, PHONE_REGIONS
 from local_uc.lake import Lake
 
 SAMPLE = 25
@@ -61,6 +62,8 @@ def _analyzer():
     from presidio_analyzer.nlp_engine import NlpEngineProvider
     from presidio_analyzer.predefined_recognizers import PhoneRecognizer
 
+    from lakegov.redact import OfflineEmailRecognizer
+
     nlp = NlpEngineProvider(
         nlp_configuration={
             "nlp_engine_name": "spacy",
@@ -69,8 +72,10 @@ def _analyzer():
     ).create_engine()
     registry = RecognizerRegistry()
     registry.load_predefined_recognizers(nlp_engine=nlp)
+    registry.remove_recognizer("EmailRecognizer")
+    registry.add_recognizer(OfflineEmailRecognizer())
     registry.remove_recognizer("PhoneRecognizer")
-    registry.add_recognizer(PhoneRecognizer(supported_regions=("IN",)))
+    registry.add_recognizer(PhoneRecognizer(supported_regions=PHONE_REGIONS))
     return AnalyzerEngine(registry=registry, nlp_engine=nlp, supported_languages=["en"])
 
 
@@ -79,7 +84,7 @@ def classify(values: list[str]) -> str | None:
     whole, partial = Counter(), Counter()
     for value in values:
         kinds_whole, kinds_partial = set(), set()
-        for hit in _analyzer().analyze(value, "en", entities=list(KINDS), score_threshold=0.4):
+        for hit in _analyzer().analyze(value, "en", entities=list(KINDS), score_threshold=MIN_SCORE):
             covers = (hit.end - hit.start) >= 0.7 * len(value)
             (kinds_whole if covers else kinds_partial).add(hit.entity_type)
         whole.update(kinds_whole)

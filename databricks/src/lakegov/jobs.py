@@ -9,7 +9,7 @@ from pathlib import Path
 
 from lakegov import erasure, governance, pipeline, retention
 from lakegov.contract import Contract
-from lakegov.engine import Engine, SparkEngine
+from lakegov.engine import Engine, SparkEngine, validate_catalog
 
 log = logging.getLogger("lakegov")
 
@@ -77,7 +77,7 @@ def render(root: Path, check: bool) -> int:
 def parser() -> argparse.ArgumentParser:
     top = argparse.ArgumentParser(prog="lakegov", description=__doc__)
     top.add_argument("--root", type=Path, default=Path(), help="folder that holds contracts/ and databricks/")
-    top.add_argument("--catalog", default="lake")
+    top.add_argument("--catalog", default="lake", type=validate_catalog)
     commands = top.add_subparsers(dest="command", required=True)
     commands.add_parser("deploy").add_argument("--mode", choices=["abac", "manual"], default="abac")
     commands.add_parser("check-labels")

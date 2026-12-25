@@ -11,7 +11,7 @@ import sys
 import tempfile
 import time
 from collections import defaultdict
-from datetime import date
+from datetime import UTC, datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -72,14 +72,14 @@ def main() -> None:
 
     def share(pairs: list[tuple[int, int]]) -> str:
         done, total = sum(p[0] for p in pairs), sum(p[1] for p in pairs)
-        return f"{done} of {total} ({done / total:.0%})"
+        return f"{done} of {total} ({done / total:.0%})" if total else "0 of 0 (n/a)"
 
     def listing(columns: list[str]) -> str:
         return ", ".join(f"`{c}`" for c in columns) or "none"
 
     text = f"""# Results
 
-Written by `scripts/measure.py` on {date.today()}, on the local stand-in ({platform.system()}, Python \
+Written by `scripts/measure.py` on {datetime.now(UTC).date()}, on the local stand-in ({platform.system()}, Python \
 {platform.python_version()}). Data is synthetic. Timings show the shape of the work and say nothing about Databricks.
 
 | Measure | Value |
