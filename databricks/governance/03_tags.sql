@@ -77,6 +77,10 @@ ALTER TABLE ${catalog}.gold.daily_sales ALTER COLUMN revenue SET TAGS ('sensitiv
 ALTER TABLE ${catalog}.governance.city_regions ALTER COLUMN city SET TAGS ('sensitivity' = 'public');
 ALTER TABLE ${catalog}.governance.city_regions ALTER COLUMN region SET TAGS ('sensitivity' = 'public');
 
+ALTER TABLE ${catalog}.governance.job_lock ALTER COLUMN name SET TAGS ('sensitivity' = 'internal');
+ALTER TABLE ${catalog}.governance.job_lock ALTER COLUMN holder SET TAGS ('sensitivity' = 'internal');
+ALTER TABLE ${catalog}.governance.job_lock ALTER COLUMN expires_at SET TAGS ('sensitivity' = 'internal');
+
 ALTER TABLE ${catalog}.governance.ingestion_log ALTER COLUMN source_file SET TAGS ('sensitivity' = 'internal');
 ALTER TABLE ${catalog}.governance.ingestion_log ALTER COLUMN source SET TAGS ('sensitivity' = 'internal');
 ALTER TABLE ${catalog}.governance.ingestion_log ALTER COLUMN rows_accepted SET TAGS ('sensitivity' = 'internal');

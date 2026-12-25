@@ -159,7 +159,7 @@ class Lake:
         groups = USERS[user]
         self.statements.append(sql)
         commands = [
-            (rf"CREATE\s+(SCHEMA|VOLUME)\s+IF\s+NOT\s+EXISTS\s+{NAME}", lambda: []),
+            (rf"CREATE\s+(SCHEMA|VOLUME)\s+IF\s+NOT\s+EXISTS\s+{NAME}", list),
             (
                 rf"CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+(?P<table>{NAME})\s*\((?P<columns>.*)\)\s*USING\s+DELTA"
                 r"\s+TBLPROPERTIES\s*\((?P<properties>.*)\)",

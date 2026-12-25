@@ -31,8 +31,9 @@ Evidence for each place is in `governance.deletion_evidence`. It holds counts, n
 | `WAITING ... legal hold` | Someone set a hold (`hold_until` is inclusive in UTC) | Nothing. It runs starting the day after the hold date; any active hold also pauses `VACUUM` in `verify` and `retention` |
 | `WAITING ... shared with another customer` | Two customers share a phone or email in Silver, Bronze, or landing | Decide whose records they are, correct the data, and let the job run again (if the other customer also has an approved request with no hold, both are erased without waiting: the other's identifiers are saved to its work file first, so none are lost) |
 | `FAILED` in the erase step | The job stopped half way (or work file is missing while `ERASING`) | Run it again to continue from the saved identifiers. If the work file itself is missing in `ERASING`, investigate and restore it before retrying |
-| `FOUND` in the evidence | A trace is left | Look at `object_name`. Often a pipeline run overlapped. If status is `ERASING`, re-run `erase` directly; if status is `ERASED`, resolve the source trace and update status to `APPROVED` via governed SQL (do not use `record-notice`, which only applies to `AWAITING_NOTICE`) |
+| `FOUND` in the evidence | A trace is left | Look at `object_name`. A partner may have sent the data again. If status is `ERASING`, re-run `erase` directly; if status is `ERASED`, resolve the source trace and update status to `APPROVED` via governed SQL (do not use `record-notice`, which only applies to `AWAITING_NOTICE`) |
 | `NOT_CHECKABLE` | An old version could not be read for another reason | Read `detail`. In `manual` mode this is expected: Databricks has no time travel on tables with a filter or mask attached |
+| `nothing was done: ... held by ...` | Another job was changing the lake | Nothing, unless it repeats. The lock of a killed job ends after one hour |
 | `requests older than 60 days` | 30 days are left | Tell the data protection owner |
 
 ## Outside this job
@@ -44,5 +45,7 @@ and note it on the request.
 
 ## Load a rejected file again
 
-Fix the cause with the partner, or publish a new contract version. Then run
+If the job reports that a file name is not allowed, rename the file; it is then loaded by the next run.
+
+Otherwise fix the cause with the partner, or publish a new contract version. Then run
 `lakegov ingest --replay orders/orders_0042.jsonl`. Loading a file twice does not create duplicates.

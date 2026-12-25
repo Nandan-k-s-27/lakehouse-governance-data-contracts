@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 Row = dict[str, Any]
+ERROR_CODE_RE = re.compile(r"\[([A-Z][A-Z0-9_.]+)\]")
 CATALOG_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
@@ -15,6 +16,17 @@ def validate_catalog(catalog: str) -> str:
     if not isinstance(catalog, str) or not CATALOG_RE.fullmatch(catalog):
         raise ValueError(f"Invalid catalog name: {catalog!r}")
     return catalog
+
+
+def timestamp(moment: datetime) -> str:
+    """A moment as a SQL literal."""
+    return f"TIMESTAMP '{moment.isoformat(sep=' ')}'"
+
+
+def error_code(error: Exception) -> str | None:
+    """The code in a message such as `[DELTA_VERSION_NOT_FOUND] ...`. Safe to log, unlike the message."""
+    match = ERROR_CODE_RE.search(str(error))
+    return match.group(1) if match else None
 
 
 class Engine(Protocol):

@@ -13,8 +13,8 @@ sync:
 artifacts:
   lakegov:
     type: whl
-    # Clean dist/ before building so jobs.yml's ../../dist/*.whl glob matches only the current wheel.
-    build: uv build --wheel
+    # --clear, because jobs.yml installs every wheel it finds in dist/.
+    build: uv build --wheel --clear
     path: .
 
 variables:

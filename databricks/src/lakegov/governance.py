@@ -18,6 +18,10 @@ ALLOWED_GEO_SCOPES = frozenset({"region"})
 IDENTIFIER_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 TABLE_RE = re.compile(r"^[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*$")
 ALREADY_EXISTS_RE = re.compile(r"\[(?:[A-Z0-9_.]*ALREADY_EXISTS)\]")
+SQL_TOKEN_RE = re.compile(
+    r"""'(?:\\.|''|[^'\\])*' | "(?:""|[^"])*" | `(?:``|[^`])*` | --[^\n]* | /\*.*?\*/ | [^'"`;/-]+ | .""",
+    re.DOTALL | re.VERBOSE,
+)
 TAG_HELP = {
     "sensitivity": "How far a column may travel. See docs/policy.md",
     "pii": "Kind of personal data in the column",
@@ -39,24 +43,29 @@ def load_labels(folder: Path) -> Labels:
         for column, label in columns.items():
             if not isinstance(column, str) or not IDENTIFIER_RE.fullmatch(column):
                 raise ValueError(f"{table}.{column!r}: column name must match [a-z][a-z0-9_]*")
-            if not isinstance(label, dict):
-                raise ValueError(f"{table}.{column}: label must be a mapping")
-            unknown = set(label) - ALLOWED_KEYS
-            if unknown:
-                raise ValueError(f"{table}.{column}: unknown label keys: {', '.join(sorted(unknown))}")
-            for key, value in label.items():
-                if not isinstance(value, str) or not IDENTIFIER_RE.fullmatch(value):
-                    raise ValueError(f"{table}.{column}.{key}: value {value!r} must match [a-z][a-z0-9_]*")
-            if label.get("level") not in LEVELS:
-                raise ValueError(f"{table}.{column}: level must be one of {', '.join(LEVELS)}")
-            if "pii" in label:
-                if label["level"] != "restricted":
-                    raise ValueError(f"{table}.{column}: personal data must be labelled restricted")
-                if label["pii"] not in ALLOWED_PII:
-                    raise ValueError(f"{table}.{column}: unknown pii kind {label['pii']!r}")
-            if "geo_scope" in label and label["geo_scope"] not in ALLOWED_GEO_SCOPES:
-                raise ValueError(f"{table}.{column}: geo_scope must be one of {', '.join(sorted(ALLOWED_GEO_SCOPES))}")
+            if problem := _label_problem(label):
+                raise ValueError(f"{table}.{column}{problem}")
     return labels
+
+
+def _label_problem(label: object) -> str | None:
+    """Names and values end up in SQL, so anything unexpected is refused."""
+    if not isinstance(label, dict):
+        return ": label must be a mapping"
+    if unknown := set(label) - ALLOWED_KEYS:
+        return f": unknown label keys: {', '.join(sorted(unknown))}"
+    for key, value in label.items():
+        if not isinstance(value, str) or not IDENTIFIER_RE.fullmatch(value):
+            return f".{key}: value {value!r} must match [a-z][a-z0-9_]*"
+    if label.get("level") not in LEVELS:
+        return f": level must be one of {', '.join(LEVELS)}"
+    if "pii" in label and label["level"] != "restricted":
+        return ": personal data must be labelled restricted"
+    if "pii" in label and label["pii"] not in ALLOWED_PII:
+        return f": unknown pii kind {label['pii']!r}"
+    if "geo_scope" in label and label["geo_scope"] not in ALLOWED_GEO_SCOPES:
+        return f": geo_scope must be one of {', '.join(sorted(ALLOWED_GEO_SCOPES))}"
+    return None
 
 
 def tags_of(label: dict[str, str]) -> dict[str, str]:
@@ -127,58 +136,16 @@ def generated_files(folder: Path) -> dict[Path, str]:
 
 
 def _split_sql(text: str) -> list[str]:
-    """Split SQL into statements while honoring quotes, escapes, and line/block comments."""
-    parts: list[str] = []
-    buf: list[str] = []
-    i, n = 0, len(text)
-    quote: str | None = None
-    while i < n:
-        ch = text[i]
-        nxt = text[i + 1] if i + 1 < n else ""
-        if quote is not None:
-            buf.append(ch)
-            if quote == "'" and ch == "\\" and i + 1 < n:
-                buf.append(nxt)
-                i += 2
-                continue
-            if ch == quote:
-                if nxt == quote:
-                    buf.append(nxt)
-                    i += 2
-                    continue
-                quote = None
-            i += 1
-            continue
-        if ch == "-" and nxt == "-":
-            i += 2
-            while i < n and text[i] != "\n":
-                i += 1
-            continue
-        if ch == "/" and nxt == "*":
-            i += 2
-            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
-                i += 1
-            i += 2
-            buf.append(" ")
-            continue
-        if ch in ("'", '"', "`"):
-            quote = ch
-            buf.append(ch)
-            i += 1
-            continue
-        if ch == ";":
-            statement = "".join(buf).strip()
-            if statement:
-                parts.append(statement)
-            buf.clear()
-            i += 1
-            continue
-        buf.append(ch)
-        i += 1
-    tail = "".join(buf).strip()
-    if tail:
-        parts.append(tail)
-    return parts
+    """Split SQL into statements. A semicolon inside quotes or a comment does not end one."""
+    parts = [""]
+    for token in SQL_TOKEN_RE.findall(text):
+        if token == ";":
+            parts.append("")
+        elif token.startswith("/*"):
+            parts[-1] += " "
+        elif not token.startswith("--"):
+            parts[-1] += token
+    return [part.strip() for part in parts if part.strip()]
 
 
 def statements(path: Path) -> list[str]:

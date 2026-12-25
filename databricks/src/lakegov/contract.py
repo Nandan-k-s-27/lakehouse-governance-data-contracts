@@ -17,23 +17,34 @@ from typing import Any
 
 import yaml
 
-TIMESTAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:[Zz]|[+-]\d{2}:\d{2})$")
+# These checks must be at least as strict as Spark's CAST. A value that passes here and fails there would stop every
+# later run of the pipeline, because Bronze keeps the row.
+TIMESTAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$")
+MAX_OFFSET = timedelta(hours=18)
+BIGINT_MAX = 2**63 - 1
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 DECIMAL_TYPE_RE = re.compile(r"^decimal\(\s*(\d+)\s*,\s*(\d+)\s*\)$", re.IGNORECASE)
 MAX_FUTURE_SKEW = timedelta(minutes=5)
 
 
 def _is_number(value: Any) -> bool:
-    return isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value)
+    if isinstance(value, float):
+        return math.isfinite(value)
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_integer(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and -BIGINT_MAX - 1 <= value <= BIGINT_MAX
 
 
 def _is_timestamp(value: Any) -> bool:
     if not isinstance(value, str) or not TIMESTAMP_RE.fullmatch(value):
         return False
     try:
-        return datetime.fromisoformat(value).tzinfo is not None
+        offset = datetime.fromisoformat(value).utcoffset()
     except ValueError:
         return False
+    return offset is not None and abs(offset) <= MAX_OFFSET
 
 
 def _is_date(value: Any) -> bool:
@@ -41,9 +52,9 @@ def _is_date(value: Any) -> bool:
         return False
     try:
         date.fromisoformat(value)
-        return True
     except ValueError:
         return False
+    return True
 
 
 def _decimal_scale_ok(value: int | float, precision: int, scale: int) -> bool:
@@ -60,7 +71,7 @@ def _decimal_scale_ok(value: int | float, precision: int, scale: int) -> bool:
 TYPES: dict[str, Callable[[Any], bool]] = {
     "string": lambda v: isinstance(v, str),
     "number": _is_number,
-    "integer": lambda v: isinstance(v, int) and not isinstance(v, bool),
+    "integer": _is_integer,
     "boolean": lambda v: isinstance(v, bool),
     "timestamp": _is_timestamp,
     "date": _is_date,
@@ -218,12 +229,10 @@ class Contract:
                     found.append(f"{name}: breaks decimal precision/scale")
         return found
 
-    def is_fresh(self, records: list[dict[str, Any]], received_at: datetime) -> bool | None:
-        """Whether the newest accepted record is recent enough. None when there is nothing to judge."""
-        if not self.freshness or not records:
+    def is_fresh(self, moments: list[datetime], received_at: datetime) -> bool | None:
+        """Whether the newest of these event times is recent enough. None when there is nothing to judge."""
+        if not self.freshness or not moments:
             return None
-        max_allowed = received_at + MAX_FUTURE_SKEW
-        eligible = [ts for r in records if (ts := datetime.fromisoformat(r[self.freshness_column])) <= max_allowed]
-        if not eligible:
-            return False
-        return received_at - max(eligible) <= self.freshness
+        # A date in the far future would otherwise hide a feed that has stopped.
+        plausible = [m for m in moments if m <= received_at + MAX_FUTURE_SKEW]
+        return bool(plausible) and received_at - max(plausible) <= self.freshness

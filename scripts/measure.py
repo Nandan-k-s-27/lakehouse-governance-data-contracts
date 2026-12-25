@@ -17,7 +17,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT)]
 
-from lakegov import erasure, governance  # noqa: E402
+from lakegov import deletion_requests, erasure, governance  # noqa: E402
 from local_uc.__main__ import GOVERNANCE, build  # noqa: E402
 from local_uc.lake import Lake  # noqa: E402
 from local_uc.scanner import scan  # noqa: E402
@@ -57,7 +57,7 @@ def main() -> None:
         audit = (ROOT / "queries" / "audit.sql").read_text(encoding="utf-8")
         audited = median_ms(lambda: lake.sql(audit))
         start = time.perf_counter()
-        request_id = erasure.request_erasure(lake, sorted(world.customers)[10])
+        request_id = deletion_requests.request_erasure(lake, sorted(world.customers)[10])
         erasure.erase(lake, request_id)
         erased = time.perf_counter() - start
         lake.advance(7.1)

@@ -13,6 +13,7 @@ concurrency:
 
 jobs:
   deploy:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     environment: production
@@ -37,7 +38,6 @@ jobs:
           DATABRICKS_CLIENT_ID: ${{ vars.PIPELINE_CLIENT_ID }}
           DATABRICKS_CLIENT_SECRET: ${{ secrets.PIPELINE_CLIENT_SECRET }}
         run: |
-          rm -rf dist
           databricks bundle deploy --target prod
           databricks bundle run deploy_governance --target prod
       - name: Test access as each persona
