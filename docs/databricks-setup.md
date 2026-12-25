@@ -36,10 +36,23 @@ tables with an attached filter or mask, so `verify` will not mark a request as v
    uv run pytest tests/personas/test_personas.py
    ```
 
-`.github/workflows/deploy.yml` does steps 3 and 5. Run it from `main` against a workspace with seeded data
-(step 4), configure the `production` environment with a required reviewer and secrets, and set `LAKEGOV_CATALOG`
-to match `BUNDLE_VAR_catalog` (the workflow derives both from `vars.CATALOG`, defaulting to `lake`, and passes
-`BUNDLE_VAR_policy_mode` from `vars.POLICY_MODE`, defaulting to `abac`).
+## Deploy from GitHub
+
+`.github/workflows/deploy.yml` does steps 3 and 5. It is started by hand and only runs from `main`. The persona tests
+need data, so do step 4 before the first run. Create an environment called `production` with a required reviewer and:
+
+| Name | Kind | Value |
+|---|---|---|
+| `DATABRICKS_HOST` | Variable | Workspace address |
+| `DATABRICKS_HTTP_PATH` | Variable | HTTP path of the SQL warehouse for the persona tests |
+| `ALERT_EMAIL` | Variable | Who hears about failed jobs |
+| `PIPELINE_CLIENT_ID`, `PIPELINE_CLIENT_SECRET` | Variable, secret | The pipeline's service principal |
+| `SOUTH_ANALYST_CLIENT_ID`, `SOUTH_ANALYST_CLIENT_SECRET` | Variable, secret | Test identity in `south_analysts` |
+| `FRAUD_INVESTIGATOR_CLIENT_ID`, `FRAUD_INVESTIGATOR_CLIENT_SECRET` | Variable, secret | Test identity in `fraud_investigators` |
+| `NEWCOMER_CLIENT_ID`, `NEWCOMER_CLIENT_SECRET` | Variable, secret | Test identity in no group |
+| `CATALOG`, `POLICY_MODE` | Variable, optional | Default to `lake` and `abac` |
+
+Then protect `main` and make the checks of the `pull-request` and `contract-gate` workflows required.
 
 ## Compare the scanner
 

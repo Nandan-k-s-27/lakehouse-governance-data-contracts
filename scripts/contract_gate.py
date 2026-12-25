@@ -148,75 +148,52 @@ def _scan_current(root: Path) -> tuple[list[str], list[str]]:
 def check(base: str) -> list[str]:
     root = repo_root()
     ref = resolve_base(base, root)
-    raw_published = git(
-        "-c", "core.quotePath=false", "ls-tree", "-r", "--name-only", "-z", ref, "--", "contracts/", cwd=root
-    )
-    published = [p for p in raw_published.split("\0") if p and _is_contract(p)]
+    listing = git("-c", "core.quotePath=false", "ls-tree", "-r", "--name-only", "-z", ref, "--", "contracts/", cwd=root)
+    published = [p for p in listing.split("\0") if p and _is_contract(p)]
     current, problems = _scan_current(root)
     problems += [f"{path}: a published contract was removed or renamed" for path in published if path not in current]
     for path in current:
-        file_path = root / path
-        after = file_path.read_text(encoding="utf-8")
-        if path not in published:
-            try:
-                if not tool("lint", "--", path, cwd=root):
-                    problems.append(f"{path}: not a valid contract")
-                    continue
-            except ToolError as exc:
-                problems.append(f"{path}: tool failed: {exc}")
-                continue
-            try:
-                after_doc = yaml.safe_load(after)
-            except yaml.YAMLError as exc:
-                problems.append(f"{path}: invalid YAML: {exc}")
-                continue
-            _, err = _parse_version(after_doc, path)
-            if err:
-                problems.append(err)
-            elif runtime_err := _check_runtime_contract(file_path, path, after_doc):
-                problems.append(runtime_err)
-            continue
-        before = git("show", f"{ref}:{path}", cwd=root)
+        before = git("show", f"{ref}:{path}", cwd=root) if path in published else None
+        after = (root / path).read_text(encoding="utf-8")
         if before == after:
             continue
         try:
-            if not tool("lint", "--", path, cwd=root):
-                problems.append(f"{path}: not a valid contract")
-                continue
+            problems += _check_contract(root, path, before, after)
         except ToolError as exc:
             problems.append(f"{path}: tool failed: {exc}")
-            continue
+        except yaml.YAMLError as exc:
+            problems.append(f"{path}: invalid YAML: {exc}")
+    return problems
+
+
+def _check_contract(root: Path, path: str, before: str | None, after: str) -> list[str]:
+    """Problems with one new or changed contract. `before` is None when it was not published yet."""
+    if not tool("lint", "--", path, cwd=root):
+        return [f"{path}: not a valid contract"]
+    problems = []
+    if before is not None:
         with tempfile.TemporaryDirectory() as folder:
             old = Path(folder) / "published.yaml"
             old.write_text(before, encoding="utf-8")
-            try:
-                if not tool("breaking", "--", str(old), path, cwd=root):
-                    problems.append(f"{path}: breaking change. Publish a v2 file beside it instead")
-            except ToolError as exc:
-                problems.append(f"{path}: tool failed: {exc}")
-                continue
-        try:
-            before_doc = yaml.safe_load(before)
-            after_doc = yaml.safe_load(after)
-        except yaml.YAMLError as exc:
-            problems.append(f"{path}: invalid YAML: {exc}")
-            continue
-        old_ver, old_err = _parse_version(before_doc, path)
-        new_ver, new_err = _parse_version(after_doc, path)
-        if new_err:
-            problems.append(new_err)
-        elif old_err:
-            problems.append(old_err)
-        elif old_ver is not None and new_ver is not None:
-            if new_ver == old_ver:
-                problems.append(f"{path}: changed without a new version number")
-            elif new_ver < old_ver:
-                problems.append(
-                    f"{path}: version downgraded ({'.'.join(map(str, old_ver))} -> {'.'.join(map(str, new_ver))})"
-                )
-        if runtime_err := _check_runtime_contract(file_path, path, after_doc):
-            problems.append(runtime_err)
-    return problems
+            if not tool("breaking", "--", str(old), path, cwd=root):
+                problems.append(f"{path}: breaking change. Publish a v2 file beside it instead")
+    document = yaml.safe_load(after)
+    problems += [_version_problem(path, before, document), _check_runtime_contract(root / path, path, document)]
+    return [p for p in problems if p]
+
+
+def _version_problem(path: str, before: str | None, document: Any) -> str | None:
+    new, problem = _parse_version(document, path)
+    if new is None or before is None:
+        return problem
+    old, problem = _parse_version(yaml.safe_load(before), path)
+    if old is None:
+        return problem
+    if new == old:
+        return f"{path}: changed without a new version number"
+    if new < old:
+        return f"{path}: version downgraded ({'.'.join(map(str, old))} -> {'.'.join(map(str, new))})"
+    return None
 
 
 def _is_contract(path: str) -> bool:

@@ -10,7 +10,9 @@
 | Analysts are granted **named tables**, not schemas | A row filter does not apply to a table without the region tag. Granting tables one by one, with a test that each has the tag, closes that gap |
 | Bronze and quarantine are closed to people | Raw payloads cannot be masked in part. They are also tagged, so a grant made by mistake shows `******` |
 | Contract checked in CI **and** on every file | CI catches planned changes. A partner can also change the API without a pull request |
-| Gold is rebuilt from Silver every time | An erased customer leaves the totals, and there is no second deletion rule to maintain |
+| Gold is always rebuilt as a whole from Silver | An erased customer leaves the totals, and there is no second deletion rule to maintain |
+| One job at a time, with a lock in a Delta table | `max_concurrent_runs` stops a job from overlapping itself, not another job. A pipeline run that had already read Bronze could write an erased person back |
+| Records are checked at least as strictly as Spark casts | A value that passes the check and then fails a `CAST` would stop every later run, because Bronze keeps it |
 
 ## Where this differs from the first plan
 
@@ -51,9 +53,8 @@ It refuses anything it does not understand. What it cannot show:
   partner files, not very large ones.
 - **A partner can send an erased person's order again.** It would be loaded as a new order. Tell the partner
   when a request is completed.
-- **No cross-job lock.** `max_concurrent_runs: 1` applies per job, not across hourly `pipeline`, daily
-  `erasure` and weekly `retention`. Schedule offsets (`:10` hourly, `02:30` daily, `03:30` Sunday) reduce
-  overlap operationally; a shared lock or serialized DAG is recommended before production scale.
+- **The job lock is a lease.** Nothing renews it, so a task that takes the lock must time out within the hour. A test
+  checks the timeouts in `jobs.yml`. SQL that someone runs by hand does not take the lock.
 - **UTC business dates vs `Asia/Kolkata` cron schedule.** Spark sessions and `engine.now()` run in UTC, while
   job schedules fire in `Asia/Kolkata` (`+05:30`), so `order_date`, `due_date` and `hold_until` follow UTC
   rather than IST midnight.

@@ -1,9 +1,10 @@
+# Tasks that change the lake wait up to 10 minutes for the lock in lakegov/lock.py. Their timeout must stay below
+# its one-hour lease.
 x-environment: &environment
   - environment_key: lakegov
     spec:
       environment_version: "4"
       dependencies:
-        # Clean dist/ before `uv build --wheel` so only one wheel matches this glob.
         - ../../dist/*.whl
 
 x-alerts: &alerts
@@ -31,7 +32,7 @@ resources:
     pipeline:
       name: governance - hourly pipeline
       max_concurrent_runs: 1
-      timeout_seconds: 5400
+      timeout_seconds: 10800
       schedule:
         quartz_cron_expression: 0 10 * * * ?
         timezone_id: Asia/Kolkata
@@ -39,7 +40,7 @@ resources:
       email_notifications: *alerts
       tasks:
         - task_key: ingest
-          timeout_seconds: 1200
+          timeout_seconds: 2400
           # Do not auto-retry: REJECTED partner files fail deterministically until fixed.
           max_retries: 0
           environment_key: lakegov
@@ -51,13 +52,23 @@ resources:
           # Good files are loaded even when another file was rejected, so carry on after a failed ingest.
           depends_on: [{task_key: ingest}]
           run_if: ALL_DONE
-          timeout_seconds: 1200
+          timeout_seconds: 2400
           max_retries: 1
           environment_key: lakegov
           python_wheel_task:
             package_name: lakegov
             entry_point: lakegov
             parameters: ["--root", "${workspace.file_path}", "--catalog", "${var.catalog}", "transform"]
+        - task_key: check_freshness
+          # Fails when the newest order is older than the contract allows, so a feed that stops is noticed.
+          depends_on: [{task_key: transform}]
+          timeout_seconds: 600
+          max_retries: 0
+          environment_key: lakegov
+          python_wheel_task:
+            package_name: lakegov
+            entry_point: lakegov
+            parameters: ["--root", "${workspace.file_path}", "--catalog", "${var.catalog}", "check-freshness"]
         - task_key: check_labels
           depends_on: [{task_key: transform}]
           timeout_seconds: 600
@@ -71,7 +82,7 @@ resources:
     erasure:
       name: governance - daily erasure and proof
       max_concurrent_runs: 1
-      timeout_seconds: 5400
+      timeout_seconds: 9000
       schedule:
         # Half past, so it does not start together with the hourly pipeline.
         quartz_cron_expression: 0 30 2 * * ?
@@ -80,7 +91,7 @@ resources:
       email_notifications: *alerts
       tasks:
         - task_key: erase
-          timeout_seconds: 1800
+          timeout_seconds: 3000
           max_retries: 1
           environment_key: lakegov
           python_wheel_task:
@@ -90,7 +101,7 @@ resources:
         - task_key: verify
           depends_on: [{task_key: erase}]
           run_if: ALL_DONE
-          timeout_seconds: 1200
+          timeout_seconds: 2400
           # Do not auto-retry: overdue or NOT_CHECKABLE proofs fail deterministically until resolved.
           max_retries: 0
           environment_key: lakegov
@@ -102,7 +113,7 @@ resources:
     retention:
       name: governance - weekly retention
       max_concurrent_runs: 1
-      timeout_seconds: 5400
+      timeout_seconds: 6600
       schedule:
         quartz_cron_expression: 0 30 3 ? * SUN
         timezone_id: Asia/Kolkata
@@ -110,7 +121,7 @@ resources:
       email_notifications: *alerts
       tasks:
         - task_key: retention
-          timeout_seconds: 2400
+          timeout_seconds: 3000
           max_retries: 1
           environment_key: lakegov
           python_wheel_task:

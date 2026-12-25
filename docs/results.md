@@ -1,18 +1,18 @@
 # Results
 
-Written by `scripts/measure.py` on 2026-12-23, on the local stand-in (Windows, Python 3.13.18). Data is synthetic. Timings show the shape of the work and say nothing about Databricks.
+Written by `scripts/measure.py` on 2026-12-25, on the local stand-in (Windows, Python 3.13.18). Data is synthetic. Timings show the shape of the work and say nothing about Databricks.
 
 | Measure | Value |
 |---|---|
 | Personal columns found by the scanner | 15 of 17 (recall 88%) |
 | Of those, recognised as the right kind | 10 of 15 |
-| Columns it flagged wrongly | 4 of 19 flagged (precision 79%) |
+| Columns it flagged wrongly | 2 of 17 flagged (precision 88%) |
 | Planted phone numbers and emails redacted, common formats | 205 of 205 (100%) |
 | Planted phone numbers and emails redacted, all formats | 205 of 257 (80%) |
-| Query time with policies / without (median of 7) | 132 ms / 59 ms |
-| "Who read this table last week?" (median of 7) | 52 ms |
-| Work to erase one person from every layer | 7 s |
-| Work to verify every old version | 7 s |
+| Query time with policies / without (median of 7) | 87 ms / 74 ms |
+| "Who read this table last week?" (median of 7) | 145 ms |
+| Work to erase one person from every layer | 16 s |
+| Work to verify every old version | 16 s |
 | Earliest time from request to complete evidence | 7 days, set by `delta.deletedFileRetentionDuration` |
 
 ## What the scanner got wrong
@@ -21,7 +21,7 @@ It looked at values in 59 columns and never saw the labels.
 
 - **Missed:** `bronze.consents_raw.payload`, `silver.customers.address`.
 - **Found for the wrong reason:** `gold.fact_orders.customer_id` (called birth_date), `silver.consents.customer_id` (called birth_date), `silver.customers.customer_id` (called birth_date), `silver.orders.customer_id` (called birth_date), `silver.support_tickets.customer_id` (called birth_date).
-- **Flagged wrongly:** `bronze.orders_raw.ingested_at`, `gold.daily_sales.order_date`, `gold.fact_orders.order_date`, `quarantine.rejected_records.rejected_at`.
+- **Flagged wrongly:** `gold.daily_sales.order_date`, `gold.fact_orders.order_date`.
 
 This is why the hand-written labels decide what gets a policy, and the scanner only gives a second opinion.
 

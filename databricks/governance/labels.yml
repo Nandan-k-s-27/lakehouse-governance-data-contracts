@@ -77,6 +77,11 @@ tables:
     city: {level: public}
     region: {level: public}
 
+  governance.job_lock:
+    name: {level: internal}
+    holder: {level: internal}
+    expires_at: {level: internal}
+
   governance.ingestion_log:
     source_file: {level: internal}
     source: {level: internal}

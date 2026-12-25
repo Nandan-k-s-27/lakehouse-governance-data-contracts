@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 from generator.data import fill
-from lakegov import erasure, governance, pipeline
+from lakegov import deletion_requests, erasure, governance, pipeline
 from lakegov.contract import Contract
 from local_uc.lake import USERS, Lake
 from local_uc.policies import LakeError
@@ -54,7 +54,7 @@ def compare(lake: Lake, sql: str) -> None:
 
 
 def erase(lake: Lake, customer_id: int) -> str:
-    request_id = erasure.request_erasure(lake, customer_id)
+    request_id = deletion_requests.request_erasure(lake, customer_id)
     removed = erasure.erase(lake, request_id)
     show([{"place": place, "records removed": n} for place, n in removed.items()])
     return request_id
@@ -146,7 +146,7 @@ def main() -> None:
                 print(f"It is now {lake.now():%Y-%m-%d} in this lake")
             elif args.command == "verify" and not verify(lake):
                 top.exit(1)
-    except (LakeError, erasure.ErasureBlocked, LookupError, ValueError, FileNotFoundError) as error:
+    except (LakeError, deletion_requests.ErasureBlocked, LookupError, ValueError, FileNotFoundError) as error:
         top.exit(1, f"{error}\n")
 
 

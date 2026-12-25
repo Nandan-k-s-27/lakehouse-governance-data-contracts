@@ -11,8 +11,9 @@ from pathlib import Path
 import pyarrow.parquet as pq
 import pytest
 
-from lakegov import erasure, pipeline
-from lakegov.erasure import Subject
+from lakegov import deletion_requests, erasure, pipeline
+from lakegov.engine import timestamp
+from lakegov.identity import Subject
 from tests.conftest import Asha
 
 
@@ -35,7 +36,7 @@ def traces_on_disk(lake) -> list[str]:
 
 @pytest.fixture
 def erased(lake):
-    request_id = erasure.request_erasure(lake, Asha.customer_id)
+    request_id = deletion_requests.request_erasure(lake, Asha.customer_id)
     lake.statements.clear()
     erasure.erase(lake, request_id)
     return lake, request_id
@@ -62,7 +63,7 @@ def test_delete_alone_is_not_enough(erased):
     lake, request_id = erased
     subject = erasure.load_subject(lake, request_id)
     assert erasure.count_traces(lake, "silver.customers", subject, version=1) == 1
-    with pytest.raises(erasure.ErasureBlocked, match="old versions stay readable until"):
+    with pytest.raises(deletion_requests.ErasureBlocked, match="old versions stay readable until"):
         erasure.verify(lake, request_id)
 
 
@@ -71,7 +72,7 @@ def test_nothing_is_left_on_disk_after_retention(erased):
     lake.advance(7.1)
     assert erasure.verify(lake, request_id)
     assert traces_on_disk(lake) == []
-    request = erasure.get_request(lake, request_id)
+    request = deletion_requests.get_request(lake, request_id)
     assert request["status"] == "VERIFIED" and request["verified_at"]
 
 
@@ -88,7 +89,7 @@ def test_identifiers_never_appear_in_sql(erased):
 def test_other_people_keep_their_data(lake):
     query = "SELECT COUNT(*) AS n FROM ${catalog}.silver.%s WHERE customer_id <> 999001 OR customer_id IS NULL"
     before = {t: lake.sql(query % t)[0]["n"] for t in ("customers", "orders", "support_tickets", "consents")}
-    erasure.erase(lake, erasure.request_erasure(lake, Asha.customer_id))
+    erasure.erase(lake, deletion_requests.request_erasure(lake, Asha.customer_id))
     assert {t: lake.sql(query % t)[0]["n"] for t in before} == before
     ticket = lake.sql("SELECT body, body_redacted FROM ${catalog}.silver.support_tickets WHERE ticket_id = 'RAVI-T1'")[
         0
@@ -107,7 +108,7 @@ def test_the_next_pipeline_run_does_not_bring_them_back(erased, contract):
 
 def test_a_crash_half_way_can_be_finished(lake, monkeypatch):
     """The first run dies after Bronze is clean, when the old email can no longer be looked up."""
-    request_id = erasure.request_erasure(lake, Asha.customer_id)
+    request_id = deletion_requests.request_erasure(lake, Asha.customer_id)
     with monkeypatch.context() as patch:
         patch.setattr(erasure, "_erase_silver", lambda *_: (_ for _ in ()).throw(OSError("cluster lost")))
         assert erasure.erase_all(lake) == {request_id: "FAILED"}
@@ -136,7 +137,7 @@ def test_verify_fails_when_an_old_version_survives(erased, monkeypatch):
     lake.advance(8)
     monkeypatch.setattr(erasure, "vacuum", lambda *_: None)
     assert erasure.verify(lake, request_id) is False
-    assert erasure.get_request(lake, request_id)["status"] == "ERASED"
+    assert deletion_requests.get_request(lake, request_id)["status"] == "ERASED"
     results = lake.sql("SELECT result FROM ${catalog}.governance.deletion_evidence WHERE phase = 'VERIFY'")
     assert "FOUND" in {r["result"] for r in results}
 
@@ -144,7 +145,7 @@ def test_verify_fails_when_an_old_version_survives(erased, monkeypatch):
 def test_manual_mode_never_claims_what_it_cannot_check(make_lake):
     """Databricks refuses time travel on tables with a table-level filter or mask, so proof is incomplete."""
     lake = make_lake("manual")
-    request_id = erasure.request_erasure(lake, Asha.customer_id)
+    request_id = deletion_requests.request_erasure(lake, Asha.customer_id)
     erasure.erase(lake, request_id)
     lake.advance(8)
     assert erasure.verify(lake, request_id) is False
@@ -163,22 +164,22 @@ def test_verify_blocked_by_self_hold_and_other_request_hold(erased, monkeypatch)
     work_file = erasure._work_file(lake, request_id)
 
     # Self-hold blocks verify before any vacuum or unlink.
-    erasure.set_hold(lake, request_id, lake.now().date().isoformat())
-    with pytest.raises(erasure.ErasureBlocked, match="legal hold"):
+    deletion_requests.set_hold(lake, request_id, lake.now().date().isoformat())
+    with pytest.raises(deletion_requests.ErasureBlocked, match="legal hold"):
         erasure.verify(lake, request_id)
     assert vacuums == []
     assert work_file.exists()
-    assert erasure.get_request(lake, request_id)["status"] == "ERASED"
+    assert deletion_requests.get_request(lake, request_id)["status"] == "ERASED"
 
     # Global active hold on another customer's request also pauses verify's VACUUM.
-    erasure.set_hold(lake, request_id, None)
-    other_id = erasure.request_erasure(lake, 100001)
-    erasure.set_hold(lake, other_id, "2099-01-01")
-    with pytest.raises(erasure.ErasureBlocked, match="active legal hold"):
+    deletion_requests.set_hold(lake, request_id, None)
+    other_id = deletion_requests.request_erasure(lake, 100001)
+    deletion_requests.set_hold(lake, other_id, "2099-01-01")
+    with pytest.raises(deletion_requests.ErasureBlocked, match="active legal hold"):
         erasure.verify(lake, request_id)
     assert vacuums == []
     assert work_file.exists()
-    assert erasure.get_request(lake, request_id)["status"] == "ERASED"
+    assert deletion_requests.get_request(lake, request_id)["status"] == "ERASED"
 
 
 def test_empty_email_does_not_corrupt_or_delete_unrelated_rows(lake):
@@ -202,7 +203,7 @@ def test_empty_email_does_not_corrupt_or_delete_unrelated_rows(lake):
     assert subject.triage('{"customer_id": 999999, "city": ""}') == '{"customer_id": 999999, "city": ""}'
     erasure._publish_keys(lake, subject)
     assert erasure.count_traces(lake, "bronze.orders_raw", subject) == 0
-    erasure.erase(lake, erasure.request_erasure(lake, Asha.customer_id))
+    erasure.erase(lake, deletion_requests.request_erasure(lake, Asha.customer_id))
     assert lake.sql("SELECT record_id FROM ${catalog}.bronze.orders_raw WHERE record_id = 'blank-row'") == [
         {"record_id": "blank-row"}
     ]
@@ -245,7 +246,7 @@ def test_unicode_escapes_and_non_ascii_erase_cleanly(lake):
     found_ids = erasure.find_identifiers(lake, Asha.customer_id)
     assert "esc.old@example.com" in found_ids.emails
 
-    req_asha = erasure.request_erasure(lake, Asha.customer_id)
+    req_asha = deletion_requests.request_erasure(lake, Asha.customer_id)
     erasure.erase(lake, req_asha)
     kept = lake.sql("SELECT payload FROM ${catalog}.bronze.support_tickets_raw WHERE record_id = 'ravi-u1'")
     assert len(kept) == 1
@@ -258,7 +259,7 @@ def test_unicode_escapes_and_non_ascii_erase_cleanly(lake):
     lake.sql(
         f"UPDATE ${{catalog}}.silver.customers SET email = 'josé@example.com' WHERE customer_id = {Asha.relative_id}"
     )
-    req_ravi = erasure.request_erasure(lake, Asha.relative_id)
+    req_ravi = deletion_requests.request_erasure(lake, Asha.relative_id)
     erasure.erase(lake, req_ravi)
     assert lake.sql("SELECT * FROM ${catalog}.bronze.support_tickets_raw WHERE record_id = 'ravi-u1'") == []
 
@@ -271,7 +272,7 @@ def test_whitespace_padded_email_erased_and_blocks_share(lake):
     subject = erasure.find_identifiers(lake, Asha.customer_id)
     erasure._publish_keys(lake, subject)
     assert erasure.count_traces(lake, "silver.orders", subject) >= 1
-    req_id = erasure.request_erasure(lake, Asha.customer_id)
+    req_id = deletion_requests.request_erasure(lake, Asha.customer_id)
     erasure.erase(lake, req_id)
     assert lake.sql("SELECT * FROM ${catalog}.silver.orders WHERE order_id = 'ASHA-PAD'") == []
 
@@ -279,7 +280,7 @@ def test_whitespace_padded_email_erased_and_blocks_share(lake):
 def test_verify_keeps_work_file_when_status_update_fails(erased, monkeypatch):
     lake, request_id = erased
     lake.advance(8)
-    real_update = erasure._update
+    real_update = erasure.update_request
     calls = 0
 
     def fail_once(eng, rid, assignments):
@@ -289,16 +290,16 @@ def test_verify_keeps_work_file_when_status_update_fails(erased, monkeypatch):
             raise RuntimeError("transient conflict")
         real_update(eng, rid, assignments)
 
-    monkeypatch.setattr(erasure, "_update", fail_once)
+    monkeypatch.setattr(erasure, "update_request", fail_once)
     with pytest.raises(RuntimeError, match="transient conflict"):
         erasure.verify(lake, request_id)
     assert erasure._work_file(lake, request_id).exists()
-    assert erasure.get_request(lake, request_id)["status"] == "ERASED"
+    assert deletion_requests.get_request(lake, request_id)["status"] == "ERASED"
 
-    monkeypatch.setattr(erasure, "_update", real_update)
+    monkeypatch.setattr(erasure, "update_request", real_update)
     assert erasure.verify(lake, request_id) is True
     assert not erasure._work_file(lake, request_id).exists()
-    assert erasure.get_request(lake, request_id)["status"] == "VERIFIED"
+    assert deletion_requests.get_request(lake, request_id)["status"] == "VERIFIED"
 
 
 def test_find_identifiers_handles_int_phone_and_normalized_customer_id(lake):
@@ -329,10 +330,10 @@ def test_find_identifiers_handles_int_phone_and_normalized_customer_id(lake):
 
 
 def test_erasing_with_missing_work_file_refuses_to_wipe_identifiers(lake):
-    request_id = erasure.request_erasure(lake, Asha.customer_id)
-    erasure._update(lake, request_id, "status = 'ERASING'")
+    request_id = deletion_requests.request_erasure(lake, Asha.customer_id)
+    erasure.update_request(lake, request_id, "status = 'ERASING'")
     assert not erasure._work_file(lake, request_id).exists()
-    with pytest.raises(erasure.ErasureBlocked, match="work file is missing"):
+    with pytest.raises(deletion_requests.ErasureBlocked, match="work file is missing"):
         erasure.erase(lake, request_id)
 
 
@@ -395,7 +396,7 @@ def test_landing_unicode_separators_bom_and_invalid_utf8(lake):
     bad_utf8 = landing / "orders" / "orders_bad.jsonl"
     bad_utf8.write_bytes(b'{"order_id": "BAD-1", "note": "\xff"}\n')
 
-    request_id = erasure.request_erasure(lake, Asha.customer_id)
+    request_id = deletion_requests.request_erasure(lake, Asha.customer_id)
     erasure.erase(lake, request_id)
     assert u2028_file.read_text(encoding="utf-8") == u2028_line
     # BOM file parsed cleanly, so customer 999999 was scrubbed rather than deleted.
@@ -428,7 +429,7 @@ def test_body_redacted_is_checked_and_scrubbed(lake):
     subject = erasure.find_identifiers(lake, Asha.customer_id)
     erasure._publish_keys(lake, subject)
     assert erasure.count_traces(lake, "silver.support_tickets", subject) >= 2
-    request_id = erasure.request_erasure(lake, Asha.customer_id)
+    request_id = deletion_requests.request_erasure(lake, Asha.customer_id)
     erasure.erase(lake, request_id)
     row = lake.sql("SELECT body, body_redacted FROM ${catalog}.silver.support_tickets WHERE ticket_id = 'RAVI-RED'")[0]
     assert row["body"] == "clean body"
@@ -436,7 +437,7 @@ def test_body_redacted_is_checked_and_scrubbed(lake):
 
 
 def test_process_does_not_log_exception_message_pii(lake, caplog):
-    request_id = erasure.request_erasure(lake, Asha.customer_id)
+    request_id = deletion_requests.request_erasure(lake, Asha.customer_id)
 
     def fail(_eng, _rid):
         raise RuntimeError("[DELTA_V2_ERR] leaked secret@example.com")
@@ -449,5 +450,5 @@ def test_process_does_not_log_exception_message_pii(lake, caplog):
 
 
 def test_timestamp_preserves_microseconds():
-    ts = erasure._timestamp(datetime(2026, 12, 25, 10, 20, 30, 123456, tzinfo=UTC))
+    ts = timestamp(datetime(2026, 12, 25, 10, 20, 30, 123456, tzinfo=UTC))
     assert "123456" in ts

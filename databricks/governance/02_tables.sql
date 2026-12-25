@@ -210,6 +210,23 @@ CREATE TABLE IF NOT EXISTS ${catalog}.governance.deletion_evidence (
   'delta.dataSkippingStatsColumns' = 'request_id,recorded_at'
 );
 
+-- One row, held by the job that is changing the lake. See lakegov/lock.py.
+CREATE TABLE IF NOT EXISTS ${catalog}.governance.job_lock (
+  name STRING,
+  holder STRING,
+  expires_at TIMESTAMP
+) USING DELTA TBLPROPERTIES (
+  'delta.enableDeletionVectors' = 'true',
+  'delta.deletedFileRetentionDuration' = 'interval 7 days',
+  'delta.logRetentionDuration' = 'interval 30 days',
+  'delta.dataSkippingStatsColumns' = 'name'
+);
+
+-- Adds the row once. A deployment must not take the lock away from a running job.
+MERGE INTO ${catalog}.governance.job_lock AS t
+USING (SELECT 'lake' AS name) AS s ON t.name = s.name
+WHEN NOT MATCHED THEN INSERT (name) VALUES (s.name);
+
 INSERT OVERWRITE ${catalog}.governance.city_regions VALUES
   ('Delhi', 'NORTH'),
   ('Jaipur', 'NORTH'),

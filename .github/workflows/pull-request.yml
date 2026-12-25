@@ -11,8 +11,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# Databricks serverless environment 4, which runs the jobs, has Python 3.12.
 env:
-  UV_PYTHON: "3.13"
+  UV_PYTHON: "3.12"
 
 jobs:
   lint:
@@ -30,13 +31,16 @@ jobs:
         run: uv run lakegov render-tags --check
 
   controls:
-    name: controls (${{ matrix.control }})
+    name: controls (${{ matrix.control }}, ${{ matrix.python }})
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         control: [personas, classification, contract, deletion, pipeline, local_uc]
+        python: ["3.12", "3.13"]
+    env:
+      UV_PYTHON: ${{ matrix.python }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -45,3 +49,22 @@ jobs:
         with: { enable-cache: true }
       - run: uv sync --locked --extra deploy
       - run: uv run pytest tests/${{ matrix.control }} -q -n auto
+
+  wheel:
+    # The tests run from the source tree. This checks what is deployed: the wheel, with only its own dependencies.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with: { enable-cache: true }
+      - run: uv build --wheel --clear
+      - name: Install it alone and use it
+        run: |
+          uv venv --no-project /tmp/wheel
+          uv pip install --python /tmp/wheel dist/*.whl
+          cd /tmp
+          wheel/bin/lakegov --root "$GITHUB_WORKSPACE" render-tags --check
+          wheel/bin/python -c "from lakegov.redact import redact; assert redact('write to a.b@example.com') == 'write to <EMAIL>'"

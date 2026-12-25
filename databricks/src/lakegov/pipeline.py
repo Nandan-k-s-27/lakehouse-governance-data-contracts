@@ -5,12 +5,13 @@ from __future__ import annotations
 import json
 import logging
 import re
-from dataclasses import dataclass
+from collections.abc import Iterator
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
 from lakegov.contract import MAX_FUTURE_SKEW, TYPES, Contract
-from lakegov.engine import Engine
+from lakegov.engine import Engine, timestamp
 from lakegov.redact import redact
 
 log = logging.getLogger(__name__)
@@ -26,6 +27,7 @@ SOURCE_TYPES: dict[str, dict[str, str]] = {
     "support_tickets": {"customer_id": "integer", "created_at": "timestamp"},
     "consents": {"customer_id": "integer", "given_at": "timestamp", "withdrawn_at": "timestamp"},
 }
+FILE_NAME_RE = re.compile(r"[a-z_]+/[\w.-]+")
 RAW_SCHEMA = "record_id STRING, payload STRING, source_file STRING, ingested_at TIMESTAMP"
 REJECT_SCHEMA = (
     "record_id STRING, source STRING, payload STRING, reasons STRING, source_file STRING, rejected_at TIMESTAMP"
@@ -62,147 +64,165 @@ class FileResult:
 def ingest(engine: Engine, contract: Contract, replay: frozenset[str] = frozenset()) -> list[FileResult]:
     """Load landing files that have not been loaded yet, plus any named in `replay`."""
     loaded = {r["source_file"] for r in engine.sql("SELECT source_file FROM ${catalog}.governance.ingestion_log")}
-    pending: list[tuple[str, str, Path, bool]] = []
-    matched_replay: set[str] = set()
+    found = list(_landing_files(engine))
+    if missing := sorted(replay - {name for _, name, _ in found}):
+        raise FileNotFoundError(f"Unknown replay file(s): {', '.join(missing)}")
+    results = []
+    for source, source_file, path in found:
+        if source_file in loaded and source_file not in replay:
+            continue
+        if not FILE_NAME_RE.fullmatch(source_file):
+            # Names end up in SQL. The file stays where it is, and is reported on every run until it is renamed.
+            log.error("%r: not loaded, a file name may only hold letters, digits, dots, hyphens and _", source_file)
+            results.append(FileResult(source_file, 0, 1, None))
+            continue
+        results.append(_ingest_file(engine, contract, source, source_file, path, source_file in loaded))
+    return results
+
+
+def _landing_files(engine: Engine) -> Iterator[tuple[str, str, Path]]:
     for source in SOURCES:
         for path in sorted((engine.volume("landing", "files") / source).glob("*.jsonl")):
             if path.is_symlink():
                 log.warning("Skipping symlink landing file: %s/%s", source, path.name)
-                continue
-            source_file = f"{source}/{path.name}"
-            in_replay = source_file in replay
-            if in_replay:
-                matched_replay.add(source_file)
-            if source_file not in loaded or in_replay:
-                pending.append((source, source_file, path, source_file in loaded))
-    if missing_replay := sorted(replay - matched_replay):
-        raise FileNotFoundError(f"Unknown replay file(s): {', '.join(missing_replay)}")
-    return [_ingest_file(engine, contract, source, sf, path, was_loaded) for source, sf, path, was_loaded in pending]
+            else:
+                yield source, f"{source}/{path.name}", path
 
 
-def _ingest_file(
-    engine: Engine,
-    contract: Contract,
-    source: str,
-    source_file: str,
-    path: Path,
-    already_loaded: bool = False,
-) -> FileResult:
-    if not re.fullmatch(r"[a-z_]+/[\w.-]+", source_file):
-        raise ValueError(f"Unexpected landing file name: {source_file!r}")
-    now = engine.now()
-    good, bad, seen = [], [], set()
-    newest_ts: datetime | None = None
-    max_allowed = now + MAX_FUTURE_SKEW
+@dataclass
+class _Batch:
+    """One file, sorted into rows for Bronze and rows for quarantine."""
+
+    good: list[tuple] = field(default_factory=list)
+    bad: list[tuple] = field(default_factory=list)
+    event_times: list[datetime] = field(default_factory=list)
+
+
+def _parse(line: str) -> tuple[object, list[str]]:
+    try:
+        return json.loads(line, object_pairs_hook=_no_duplicate_keys), []
+    except _DuplicateKeyError:
+        return None, ["record contains duplicate JSON keys"]
+    except (ValueError, RecursionError):
+        # Also raised for numbers with thousands of digits and for very deep nesting.
+        return None, ["record is not valid JSON"]
+
+
+def _read_batch(contract: Contract, source: str, source_file: str, path: Path, now: datetime) -> _Batch:
+    batch, seen = _Batch(), set()
     try:
         # Split strictly on \n (stripping optional \r) so \u2028/\u2029/\x85 stay inside JSON strings;
         # utf-8-sig strips an optional UTF-8 BOM on line 1.
         with path.open(encoding="utf-8-sig", newline="\n") as handle:
             for number, raw in enumerate(handle, start=1):
-                line = raw.rstrip("\n")
-                if line.endswith("\r"):
-                    line = line[:-1]
+                line = raw.removesuffix("\n").removesuffix("\r")
                 if not line.strip():
                     continue
                 record_id = f"{source_file}#{number}"
-                try:
-                    record = json.loads(line, object_pairs_hook=_no_duplicate_keys)
-                except _DuplicateKeyError:
-                    record, reasons = None, ["record contains duplicate JSON keys"]
-                except json.JSONDecodeError:
-                    record, reasons = None, ["record is not valid JSON"]
-                else:
-                    reasons = _problems(contract, source, record, seen)
+                record, reasons = _parse(line)
+                reasons = reasons or _problems(contract, source, record, seen)
                 if reasons:
-                    bad.append((record_id, source, line, "; ".join(reasons), source_file, now))
-                else:
-                    good.append((record_id, line, source_file, now))
-                    if source == "orders" and contract.freshness_column:
-                        ts = datetime.fromisoformat(record[contract.freshness_column])
-                        if ts <= max_allowed and (newest_ts is None or ts > newest_ts):
-                            newest_ts = ts
+                    batch.bad.append((record_id, source, line, "; ".join(reasons), source_file, now))
+                    continue
+                batch.good.append((record_id, line, source_file, now))
+                if source == "orders" and contract.freshness_column:
+                    batch.event_times.append(datetime.fromisoformat(record[contract.freshness_column]))
     except UnicodeDecodeError:
-        good = []
-        bad = [(f"{source_file}#0", source, "", "file is not valid UTF-8", source_file, now)]
-        newest_ts = None
+        return _Batch(bad=[(f"{source_file}#0", source, "", "file is not valid UTF-8", source_file, now)])
+    return batch
 
-    prior_ids: set[str] = {
-        r["record_id"]
-        for r in engine.sql(
-            f"SELECT record_id FROM ${{catalog}}.bronze.{source}_raw WHERE source_file = '{source_file}'"
+
+def _clear_earlier_load(engine: Engine, source: str, source_file: str, batch: _Batch, already_loaded: bool) -> None:
+    """Remove what an earlier load of this file left behind, so loading it twice changes nothing."""
+    where = f"WHERE source_file = '{source_file}'"
+    earlier = {r["record_id"] for r in engine.sql(f"SELECT record_id FROM ${{catalog}}.bronze.{source}_raw {where}")}
+    rejected = engine.sql(f"SELECT 1 FROM ${{catalog}}.quarantine.rejected_records {where} LIMIT 1")
+    if not (already_loaded or earlier or rejected):
+        return
+    if already_loaded and (removed := earlier - {row[0] for row in batch.good}):
+        log.warning(
+            "%s: replay removed %d previously accepted row(s); Silver/Gold may retain stale rows",
+            source_file,
+            len(removed),
         )
-    }
-    has_quarantine = bool(
-        engine.sql(
-            f"SELECT 1 FROM ${{catalog}}.quarantine.rejected_records WHERE source_file = '{source_file}' LIMIT 1"
-        )
-    )
-    if already_loaded or prior_ids or has_quarantine:
-        if already_loaded and (removed := prior_ids - {row[0] for row in good}):
-            log.warning(
-                "%s: replay removed %d previously accepted row(s); Silver/Gold may retain stale rows",
-                source_file,
-                len(removed),
-            )
-        # Clear anything an earlier load left behind, so loading a file twice changes nothing.
-        # The log row goes in last: a file without one is loaded again.
-        for table in (f"bronze.{source}_raw", "quarantine.rejected_records", "governance.ingestion_log"):
-            engine.sql(f"DELETE FROM ${{catalog}}.{table} WHERE source_file = '{source_file}'")
-    if good:
-        engine.view("incoming", RAW_SCHEMA, good)
+    for table in (f"bronze.{source}_raw", "quarantine.rejected_records", "governance.ingestion_log"):
+        engine.sql(f"DELETE FROM ${{catalog}}.{table} {where}")
+
+
+def _ingest_file(
+    engine: Engine, contract: Contract, source: str, source_file: str, path: Path, already_loaded: bool
+) -> FileResult:
+    now = engine.now()
+    batch = _read_batch(contract, source, source_file, path, now)
+    _clear_earlier_load(engine, source, source_file, batch, already_loaded)
+    if batch.good:
+        engine.view("incoming", RAW_SCHEMA, batch.good)
         engine.sql(f"INSERT INTO ${{catalog}}.bronze.{source}_raw SELECT * FROM incoming")
-    if bad:
-        engine.view("incoming_rejects", REJECT_SCHEMA, bad)
+    if batch.bad:
+        engine.view("incoming_rejects", REJECT_SCHEMA, batch.bad)
         engine.sql("INSERT INTO ${catalog}.quarantine.rejected_records SELECT * FROM incoming_rejects")
-    if source == "orders" and contract.freshness and good:
-        is_fresh: bool | None = False if newest_ts is None else (now - newest_ts <= contract.freshness)
-    else:
-        is_fresh = None
-    result = FileResult(source_file, len(good), len(bad), is_fresh)
+    is_fresh = contract.is_fresh(batch.event_times, now)
+    result = FileResult(source_file, len(batch.good), len(batch.bad), is_fresh)
     engine.view(
         "ingested",
         "source_file STRING, source STRING, rows_accepted BIGINT, rows_rejected BIGINT, "
         "status STRING, is_fresh BOOLEAN, ingested_at TIMESTAMP",
-        [(source_file, source, len(good), len(bad), result.status, is_fresh, now)],
+        [(source_file, source, result.accepted, result.rejected, result.status, is_fresh, now)],
     )
+    # The log row goes in last: a file without one is loaded again.
     engine.sql("INSERT INTO ${catalog}.governance.ingestion_log SELECT * FROM ingested")
-    if bad or is_fresh is False:
-        log.warning("%s: %d rejected, %d accepted, fresh=%s", source_file, len(bad), len(good), is_fresh)
+    if batch.bad or is_fresh is False:
+        log.warning("%s: %d rejected, %d accepted, fresh=%s", source_file, result.rejected, result.accepted, is_fresh)
     return result
+
+
+def late_feed(engine: Engine, contract: Contract) -> str | None:
+    """Why the orders feed breaks the freshness its contract promises, or None. Catches a feed that just stops."""
+    if not contract.freshness:
+        return None
+    now = engine.now()
+    newest = engine.sql(
+        f"SELECT MAX({contract.freshness_column}) AS newest FROM ${{catalog}}.silver.orders "
+        f"WHERE {contract.freshness_column} <= {timestamp(now + MAX_FUTURE_SKEW)}"
+    )[0]["newest"]
+    if newest is None or contract.is_fresh([newest], now):
+        return None
+    return f"newest order is from {newest:%Y-%m-%d %H:%M} UTC, the contract allows {contract.freshness}"
 
 
 def _problems(contract: Contract, source: str, record: object, seen: set) -> list[str]:
     if source != "orders":
-        if not isinstance(record, dict):
-            return ["record is not a JSON object"]
-        key = SOURCES[source]
-        value = record.get(key)
-        reasons: list[str] = []
-        if value is None:
-            reasons.append(f"{key}: required")
-        elif source != "customers" and (not isinstance(value, str) or not value.strip()):
-            reasons.append(f"{key}: blank" if isinstance(value, str) else f"{key}: not a string")
-        for field_name, kind in SOURCE_TYPES[source].items():
-            field_val = record.get(field_name)
-            if field_val is not None and not TYPES[kind](field_val):
-                reasons.append(f"{field_name}: not a {kind}")
-        return reasons
+        return _type_problems(source, record)
     reasons = contract.violations(record)
-    if not reasons:
-        for column in contract.unique:
-            value = record.get(column)
-            if value is None:
-                continue
-            try:
-                pair = (column, value)
-                duplicate = pair in seen
-            except TypeError:
-                reasons.append(f"{column}: unhashable value")
-                continue
-            if duplicate:
-                reasons.append(f"{column}: repeated in this file")
-            else:
-                seen.add(pair)
+    if reasons:
+        return reasons
+    for column in contract.unique:
+        value = record.get(column)
+        if value is None:
+            continue
+        if (column, value) in seen:
+            reasons.append(f"{column}: repeated in this file")
+        seen.add((column, value))
+    return reasons
+
+
+def _type_problems(source: str, record: object) -> list[str]:
+    """Sources without a contract: the key must be there, and typed columns must survive the cast to Silver."""
+    if not isinstance(record, dict):
+        return ["record is not a JSON object"]
+    key, reasons = SOURCES[source], []
+    value = record.get(key)
+    if value is None:
+        reasons.append(f"{key}: required")
+    elif key not in SOURCE_TYPES[source] and not isinstance(value, str):
+        reasons.append(f"{key}: not a string")
+    elif isinstance(value, str) and not value.strip():
+        reasons.append(f"{key}: blank")
+    reasons += [
+        f"{name}: not a {kind}"
+        for name, kind in SOURCE_TYPES[source].items()
+        if record.get(name) is not None and not TYPES[kind](record[name])
+    ]
     return reasons
 
 

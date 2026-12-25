@@ -42,6 +42,9 @@ GOOD = {
         ({"order_ts": "2026-W52-5T10:00:00Z"}, ["order_ts: not a timestamp"]),
         ({"order_ts": "20261225T100000+0530"}, ["order_ts: not a timestamp"]),
         ({"order_ts": "2026-12-01T10:00:00Z"}, []),
+        ({"order_ts": "2026-12-01t10:00:00Z"}, ["order_ts: not a timestamp"]),
+        ({"order_ts": "2026-12-01T10:00:00+19:00"}, ["order_ts: not a timestamp"]),
+        ({"amount": 10**400}, ["amount: breaks maximum", "amount: breaks decimal precision/scale"]),
         ({"order_id": 7, "city": 3}, ["order_id: not a string", "city: not a string"]),
     ],
 )
@@ -55,9 +58,11 @@ def test_reasons_never_repeat_the_value(contract):
 
 def test_future_timestamp_cannot_mask_stale_feed(contract):
     now = datetime(2026, 12, 25, 12, 0, tzinfo=UTC)
-    assert contract.is_fresh([GOOD | {"order_ts": "2099-01-01T00:00:00Z"}], now) is False
-    stale = (now - timedelta(hours=3)).isoformat()
-    assert contract.is_fresh([GOOD | {"order_ts": stale}, GOOD | {"order_ts": "2099-01-01T00:00:00Z"}], now) is False
+    far_future, stale = datetime(2099, 1, 1, tzinfo=UTC), now - timedelta(hours=3)
+    assert contract.is_fresh([far_future], now) is False
+    assert contract.is_fresh([stale, far_future], now) is False
+    assert contract.is_fresh([stale, now], now) is True
+    assert contract.is_fresh([], now) is None
 
 
 def test_a_rule_that_cannot_be_enforced_is_an_error(tmp_path):
@@ -102,6 +107,12 @@ def test_optional_unique_column_does_not_raise_key_error():
 
 
 def test_non_orders_type_validation(contract):
+    assert pipeline._problems(
+        contract,
+        "customers",
+        {"customer_id": 2**63},
+        set(),
+    ) == ["customer_id: not a integer"]
     assert pipeline._problems(
         contract,
         "customers",
@@ -212,3 +223,33 @@ def test_duplicate_json_keys_and_invalid_utf8_are_rejected(deliver):
     }
     assert reasons["orders/dup.jsonl"] == "record contains duplicate JSON keys"
     assert reasons["orders/bad_utf8.jsonl"] == "file is not valid UTF-8"
+
+
+@pytest.mark.parametrize("line", ['{"order_id": ' + "9" * 5000 + "}", "[" * 100_000, '{"a":' * 100_000])
+def test_a_hostile_line_is_quarantined_and_does_not_stop_the_run(deliver, line):
+    folder = deliver.lake.volume("landing", "files") / "orders"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "a_hostile.jsonl").write_text(line + "\n", encoding="utf-8")
+    result = deliver("orders_after")
+    assert (result.source_file, result.status) == ("orders/orders_after.jsonl", "OK")
+    pipeline.transform(deliver.lake)
+    rejected = deliver.lake.sql("SELECT reasons FROM ${catalog}.quarantine.rejected_records")
+    assert rejected == [{"reasons": "record is not valid JSON"}]
+
+
+def test_a_badly_named_file_is_reported_and_does_not_stop_the_run(deliver, contract):
+    deliver("orders_0001")
+    folder = deliver.lake.volume("landing", "files") / "orders"
+    (folder / "orders_0001.jsonl").rename(folder / "a copy (1)'.jsonl")
+    assert deliver("orders_0002").status == "OK"
+    again = pipeline.ingest(deliver.lake, contract)
+    assert [(r.source_file, r.status) for r in again] == [("orders/a copy (1)'.jsonl", "REJECTED")]
+
+
+def test_a_feed_that_stops_is_noticed(deliver, contract):
+    assert pipeline.late_feed(deliver.lake, contract) is None  # nothing has ever arrived
+    deliver("orders_0001")
+    pipeline.transform(deliver.lake)
+    assert pipeline.late_feed(deliver.lake, contract) is None
+    deliver.lake.advance(1)
+    assert "newest order is from" in pipeline.late_feed(deliver.lake, contract)

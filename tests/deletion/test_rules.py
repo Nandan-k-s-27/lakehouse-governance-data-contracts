@@ -6,14 +6,14 @@ from datetime import UTC, date, datetime, timedelta
 
 import pytest
 
-from lakegov import erasure, retention
-from lakegov.erasure import Subject
+from lakegov import deletion_requests, erasure, retention
+from lakegov.identity import Subject, phone_key
 from tests.conftest import GOVERNANCE, Asha
 
 
 def test_legal_hold_blocks_erasure_until_it_ends(lake):
-    request_id = erasure.request_erasure(lake, Asha.customer_id)
-    erasure.set_hold(lake, request_id, (lake.now().date()).isoformat())
+    request_id = deletion_requests.request_erasure(lake, Asha.customer_id)
+    deletion_requests.set_hold(lake, request_id, (lake.now().date()).isoformat())
     assert erasure.erase_all(lake)[request_id].startswith("WAITING")
     assert erasure.find_identifiers(lake, Asha.customer_id).emails
     lake.advance(1)
@@ -21,23 +21,23 @@ def test_legal_hold_blocks_erasure_until_it_ends(lake):
 
 
 def test_inactive_people_get_48_hours_notice(lake):
-    request_id = erasure.request_erasure(lake, Asha.customer_id, "RETENTION_TEAM", "INACTIVITY")
-    with pytest.raises(erasure.ErasureBlocked, match="48 hours"):
+    request_id = deletion_requests.request_erasure(lake, Asha.customer_id, "RETENTION_TEAM", "INACTIVITY")
+    with pytest.raises(deletion_requests.ErasureBlocked, match="48 hours"):
         erasure.erase(lake, request_id)
-    erasure.record_notice(lake, request_id)
+    deletion_requests.record_notice(lake, request_id)
     lake.advance(1.9)
-    with pytest.raises(erasure.ErasureBlocked, match="48 hours"):
+    with pytest.raises(deletion_requests.ErasureBlocked, match="48 hours"):
         erasure.erase(lake, request_id)
     lake.advance(0.2)
     erasure.erase(lake, request_id)
 
 
 def test_requests_older_than_60_days_raise_an_alert(lake):
-    request_id = erasure.request_erasure(lake, Asha.customer_id)
+    request_id = deletion_requests.request_erasure(lake, Asha.customer_id)
     lake.advance(59.9)
-    assert erasure.overdue(lake) == []
+    assert deletion_requests.overdue(lake) == []
     lake.advance(0.2)
-    late = erasure.overdue(lake)
+    late = deletion_requests.overdue(lake)
     assert [r["request_id"] for r in late] == [request_id]
     assert (late[0]["due_date"] - lake.now().date()).days in (29, 30)
 
@@ -46,8 +46,8 @@ def test_shared_phone_needs_a_person_to_decide(lake):
     lake.sql(
         f"UPDATE ${{catalog}}.silver.customers SET phone = '+91 98123 45670' WHERE customer_id = {Asha.relative_id}"
     )
-    with pytest.raises(erasure.ErasureBlocked, match="shared with another customer"):
-        erasure.erase(lake, erasure.request_erasure(lake, Asha.customer_id))
+    with pytest.raises(deletion_requests.ErasureBlocked, match="shared with another customer"):
+        erasure.erase(lake, deletion_requests.request_erasure(lake, Asha.customer_id))
     assert lake.sql(f"SELECT 1 AS x FROM ${{catalog}}.silver.customers WHERE customer_id = {Asha.customer_id}")
 
 
@@ -113,8 +113,8 @@ def test_retention_removes_only_what_has_expired(lake):
 def test_a_legal_hold_pauses_retention(lake, monkeypatch):
     # Delete a row before applying the hold so pre-delete version 0 would expire if VACUUM ran.
     lake.sql("DELETE FROM ${catalog}.quarantine.rejected_records WHERE record_id IS NOT NULL")
-    request_id = erasure.request_erasure(lake, Asha.customer_id)
-    erasure.set_hold(lake, request_id, "2099-01-01")
+    request_id = deletion_requests.request_erasure(lake, Asha.customer_id)
+    deletion_requests.set_hold(lake, request_id, "2099-01-01")
     lake.advance(31)
     vacuums: list[str] = []
     monkeypatch.setattr(retention, "vacuum", lambda _eng, table: vacuums.append(table))
@@ -126,42 +126,42 @@ def test_a_legal_hold_pauses_retention(lake, monkeypatch):
 def test_request_erasure_validates_inputs_and_blocks_duplicates(lake):
     for bad_id in (0, -5, True):
         with pytest.raises(ValueError, match="positive integer"):
-            erasure.request_erasure(lake, bad_id)
+            deletion_requests.request_erasure(lake, bad_id)
     for bad_requester in ("", "   "):
         with pytest.raises(ValueError, match="requester"):
-            erasure.request_erasure(lake, Asha.customer_id, requester=bad_requester)
-    first = erasure.request_erasure(lake, Asha.customer_id)
-    with pytest.raises(erasure.ErasureBlocked, match=first):
-        erasure.request_erasure(lake, Asha.customer_id)
+            deletion_requests.request_erasure(lake, Asha.customer_id, requester=bad_requester)
+    first = deletion_requests.request_erasure(lake, Asha.customer_id)
+    with pytest.raises(deletion_requests.ErasureBlocked, match=first):
+        deletion_requests.request_erasure(lake, Asha.customer_id)
     erasure.erase(lake, first)
-    with pytest.raises(erasure.ErasureBlocked, match="ERASED"):
-        erasure.request_erasure(lake, Asha.customer_id)
+    with pytest.raises(deletion_requests.ErasureBlocked, match="ERASED"):
+        deletion_requests.request_erasure(lake, Asha.customer_id)
 
 
 def test_record_notice_and_set_hold_guards(lake):
     with pytest.raises(LookupError):
-        erasure.record_notice(lake, "DR-000000000000")
+        deletion_requests.record_notice(lake, "DR-000000000000")
     with pytest.raises(LookupError):
-        erasure.set_hold(lake, "DR-000000000000", "2099-01-01")
+        deletion_requests.set_hold(lake, "DR-000000000000", "2099-01-01")
 
-    req_id = erasure.request_erasure(lake, Asha.customer_id)
-    with pytest.raises(erasure.ErasureBlocked, match="APPROVED"):
-        erasure.record_notice(lake, req_id)
+    req_id = deletion_requests.request_erasure(lake, Asha.customer_id)
+    with pytest.raises(deletion_requests.ErasureBlocked, match="APPROVED"):
+        deletion_requests.record_notice(lake, req_id)
 
-    erasure.set_hold(lake, req_id, "2026-12-26T01:00:00+05:30")
-    assert erasure.get_request(lake, req_id)["hold_until"] == date(2026, 12, 25)
+    deletion_requests.set_hold(lake, req_id, "2026-12-26T01:00:00+05:30")
+    assert deletion_requests.get_request(lake, req_id)["hold_until"] == date(2026, 12, 25)
     for blank in ("", "   "):
         with pytest.raises(ValueError):
-            erasure.set_hold(lake, req_id, blank)
-    assert erasure.get_request(lake, req_id)["hold_until"] == date(2026, 12, 25)
-    erasure.set_hold(lake, req_id, None)
-    assert erasure.get_request(lake, req_id)["hold_until"] is None
+            deletion_requests.set_hold(lake, req_id, blank)
+    assert deletion_requests.get_request(lake, req_id)["hold_until"] == date(2026, 12, 25)
+    deletion_requests.set_hold(lake, req_id, None)
+    assert deletion_requests.get_request(lake, req_id)["hold_until"] is None
 
     erasure.erase(lake, req_id)
     lake.advance(8)
     assert erasure.verify(lake, req_id) is True
-    with pytest.raises(erasure.ErasureBlocked, match="VERIFIED"):
-        erasure.set_hold(lake, req_id, "2099-01-01")
+    with pytest.raises(deletion_requests.ErasureBlocked, match="VERIFIED"):
+        deletion_requests.set_hold(lake, req_id, "2099-01-01")
 
 
 def test_shared_identifier_checks_bronze_landing_padding_and_dual_requests(lake):
@@ -170,8 +170,8 @@ def test_shared_identifier_checks_bronze_landing_padding_and_dual_requests(lake)
         f"UPDATE ${{catalog}}.silver.customers SET email = '  {Asha.old_email.upper()}  ' "
         f"WHERE customer_id = {Asha.relative_id}"
     )
-    req_asha = erasure.request_erasure(lake, Asha.customer_id)
-    with pytest.raises(erasure.ErasureBlocked, match="shared with another customer"):
+    req_asha = deletion_requests.request_erasure(lake, Asha.customer_id)
+    with pytest.raises(deletion_requests.ErasureBlocked, match="shared with another customer"):
         erasure.erase(lake, req_asha)
 
     # Restore silver; shared email only in bronze.customers_raw still blocks.
@@ -192,7 +192,7 @@ def test_shared_identifier_checks_bronze_landing_padding_and_dual_requests(lake)
         ],
     )
     lake.sql("INSERT INTO ${catalog}.bronze.customers_raw SELECT * FROM share_b")
-    with pytest.raises(erasure.ErasureBlocked, match="shared with another customer"):
+    with pytest.raises(deletion_requests.ErasureBlocked, match="shared with another customer"):
         erasure.erase(lake, req_asha)
 
     # Clear bronze; shared email only in landing/customers still blocks.
@@ -201,17 +201,17 @@ def test_shared_identifier_checks_bronze_landing_padding_and_dual_requests(lake)
     landing_share.write_text(
         json.dumps({"customer_id": Asha.relative_id, "email": Asha.old_email}) + "\n", encoding="utf-8"
     )
-    with pytest.raises(erasure.ErasureBlocked, match="shared with another customer"):
+    with pytest.raises(deletion_requests.ErasureBlocked, match="shared with another customer"):
         erasure.erase(lake, req_asha)
 
     # If the other customer is held, erasure stays blocked.
-    req_ravi = erasure.request_erasure(lake, Asha.relative_id)
-    erasure.set_hold(lake, req_ravi, "2099-01-01")
-    with pytest.raises(erasure.ErasureBlocked, match="shared with another customer"):
+    req_ravi = deletion_requests.request_erasure(lake, Asha.relative_id)
+    deletion_requests.set_hold(lake, req_ravi, "2099-01-01")
+    with pytest.raises(deletion_requests.ErasureBlocked, match="shared with another customer"):
         erasure.erase(lake, req_asha)
 
     # Once both requests are unheld APPROVED, they do not deadlock each other.
-    erasure.set_hold(lake, req_ravi, None)
+    deletion_requests.set_hold(lake, req_ravi, None)
     assert erasure.erase_all(lake) == {req_asha: "DONE", req_ravi: "DONE"}
 
 
@@ -219,8 +219,8 @@ def test_erasing_one_of_two_sharers_keeps_the_identifiers_of_the_other(lake):
     lake.sql(
         f"UPDATE ${{catalog}}.silver.customers SET email = '{Asha.old_email}' WHERE customer_id = {Asha.relative_id}"
     )
-    first = erasure.request_erasure(lake, Asha.customer_id)
-    other = erasure.request_erasure(lake, Asha.relative_id)
+    first = deletion_requests.request_erasure(lake, Asha.customer_id)
+    other = deletion_requests.request_erasure(lake, Asha.relative_id)
     before = erasure.find_identifiers(lake, Asha.relative_id)
 
     erasure.erase(lake, first)
@@ -228,7 +228,7 @@ def test_erasing_one_of_two_sharers_keeps_the_identifiers_of_the_other(lake):
     saved = erasure.load_subject(lake, other)
     assert Asha.old_email in saved.emails
     assert before.emails <= saved.emails and before.phones <= saved.phones
-    assert erasure.get_request(lake, other)["status"] == "APPROVED"
+    assert deletion_requests.get_request(lake, other)["status"] == "APPROVED"
 
 
 def test_ten_digit_customer_id_does_not_collide_with_phone(lake):
@@ -250,7 +250,7 @@ def test_ten_digit_customer_id_does_not_collide_with_phone(lake):
     ],
 )
 def test_subject_phone_formats_match_and_scrub(phone_text):
-    assert erasure._phone_key(phone_text) == "9812345670"
+    assert phone_key(phone_text) == "9812345670"
     assert SUBJECT.is_mentioned(f"Call {phone_text} now")
     assert SUBJECT.scrub(f"Call {phone_text} now") == "Call [erased] now"
 
@@ -260,7 +260,7 @@ def test_subject_phone_formats_match_and_scrub(phone_text):
     ["+1-981-234-5670", "+44 9812345670", "1700000000123", "2026122510"],
 )
 def test_phone_key_rejects_foreign_and_non_phone_digits(not_phone):
-    assert erasure._phone_key(not_phone) is None
+    assert phone_key(not_phone) is None
 
 
 def test_subject_email_lookahead_and_nested_ownership_and_utf8():
@@ -315,3 +315,21 @@ def test_retention_validation_orphans_tmp_and_path_traversal(lake, tmp_path):
     assert not stale_tmp.exists()
     assert active_tmp.exists()
     assert outside.exists()
+
+
+def test_work_files_of_finished_requests_do_not_stay_behind(lake):
+    """A run can die after a request is VERIFIED and before its file of emails and phones is removed."""
+    done, waiting = (deletion_requests.request_erasure(lake, i) for i in (Asha.customer_id, Asha.relative_id))
+    for request_id in (done, waiting):
+        erasure._save_subject(lake, request_id, Subject(1, frozenset({"a@example.com"}), frozenset()))
+    erasure.update_request(lake, done, "status = 'VERIFIED'")
+    retention.apply_retention(lake, GOVERNANCE)
+    assert not erasure._work_file(lake, done).exists()
+    assert erasure._work_file(lake, waiting).exists()
+
+
+def test_deeply_nested_payload_is_judged_as_text():
+    subject = Subject(1, frozenset({"asha.probe@example.com"}), frozenset())
+    deep = '{"a":' * 3000 + '"%s"' + "}" * 3000
+    assert subject.triage(deep % "asha.probe@example.com") is None
+    assert subject.triage(deep % "someone@example.com") == deep % "someone@example.com"
