@@ -1,0 +1,66 @@
+apiVersion: v3.2.0
+kind: DataContract
+id: partner-api-orders
+name: Partner API orders
+version: 1.0.0
+status: active
+domain: commerce
+description:
+  purpose: Orders sent by marketplace partners, pulled every hour.
+  usage: Feeds silver.orders and the daily sales report.
+  limitations: Contains personal data. Not for marketing use.
+
+team:
+  name: partner-integrations
+  members:
+    - username: orders-contract-owner@example.com
+      role: owner
+
+support:
+  - channel: partner-integrations
+    tool: email
+    url: mailto:partner-integrations@example.com
+
+schema:
+  - name: orders
+    physicalName: orders
+    logicalType: object
+    description: One row per order line accepted by a partner.
+    properties:
+      - name: order_id
+        logicalType: string
+        description: Partner's order number. Never reused.
+        required: true
+        unique: true
+        primaryKey: true
+        primaryKeyPosition: 1
+        classification: internal
+      - name: customer_email
+        logicalType: string
+        description: Email the customer gave the partner. Any letter case.
+        required: true
+        classification: restricted
+        tags: [pii]
+      - name: city
+        logicalType: string
+        description: Delivery city in English.
+        required: true
+        classification: internal
+      - name: amount
+        logicalType: number
+        description: Order value in rupees, tax included.
+        required: true
+        classification: confidential
+        logicalTypeOptions:
+          minimum: 0
+      - name: order_ts
+        logicalType: timestamp
+        description: When the order was placed, ISO 8601 with an offset.
+        required: true
+        classification: internal
+
+slaProperties:
+  - property: freshness
+    value: 2
+    unit: h
+    element: orders.order_ts

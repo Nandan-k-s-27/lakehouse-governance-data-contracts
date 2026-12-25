@@ -1,0 +1,110 @@
+# Hand-written labels for every column. This file is the truth; 03_tags.sql is generated from it with
+# `uv run lakegov render-tags`, and a test fails if a table has a column that is not listed here.
+#
+# level: public | internal | confidential | restricted
+# pii:   what kind of personal data the column holds. identifier marks a customer number: personal,
+#        but left readable so that joins work.
+raw: &raw
+  record_id: {level: internal}
+  payload: {level: restricted, pii: raw_payload}
+  source_file: {level: internal}
+  ingested_at: {level: internal}
+
+tables:
+  bronze.customers_raw: *raw
+  bronze.orders_raw: *raw
+  bronze.support_tickets_raw: *raw
+  bronze.consents_raw: *raw
+
+  quarantine.rejected_records:
+    record_id: {level: internal}
+    source: {level: internal}
+    payload: {level: restricted, pii: raw_payload}
+    reasons: {level: internal}
+    source_file: {level: internal}
+    rejected_at: {level: internal}
+
+  silver.customers:
+    customer_id: {level: restricted, pii: identifier}
+    full_name: {level: restricted, pii: name}
+    email: {level: restricted, pii: email}
+    phone: {level: restricted, pii: phone}
+    birth_date: {level: restricted, pii: birth_date}
+    address: {level: restricted, pii: address}
+    city: {level: confidential}
+    region: {level: internal, geo_scope: region}
+    updated_at: {level: internal}
+
+  silver.orders:
+    order_id: {level: internal}
+    customer_id: {level: restricted, pii: identifier}
+    customer_email: {level: restricted, pii: email}
+    city: {level: confidential}
+    region: {level: internal, geo_scope: region}
+    amount: {level: confidential}
+    order_ts: {level: confidential}
+
+  silver.support_tickets:
+    ticket_id: {level: internal}
+    customer_id: {level: restricted, pii: identifier}
+    region: {level: internal, geo_scope: region}
+    body: {level: restricted, pii: free_text}
+    body_redacted: {level: confidential}
+    created_at: {level: internal}
+
+  silver.consents:
+    consent_id: {level: internal}
+    customer_id: {level: restricted, pii: identifier}
+    purpose: {level: confidential}
+    given_at: {level: confidential}
+    withdrawn_at: {level: confidential}
+
+  gold.fact_orders:
+    order_id: {level: internal}
+    customer_id: {level: restricted, pii: identifier}
+    city: {level: confidential}
+    region: {level: internal, geo_scope: region}
+    amount: {level: confidential}
+    order_date: {level: confidential}
+
+  gold.daily_sales:
+    order_date: {level: internal}
+    region: {level: internal, geo_scope: region}
+    orders: {level: internal}
+    revenue: {level: internal}
+
+  governance.city_regions:
+    city: {level: public}
+    region: {level: public}
+
+  governance.ingestion_log:
+    source_file: {level: internal}
+    source: {level: internal}
+    rows_accepted: {level: internal}
+    rows_rejected: {level: internal}
+    status: {level: internal}
+    is_fresh: {level: internal}
+    ingested_at: {level: internal}
+
+  governance.deletion_requests:
+    request_id: {level: internal}
+    customer_id: {level: restricted, pii: identifier}
+    requester: {level: confidential}
+    reason: {level: confidential}
+    status: {level: internal}
+    requested_at: {level: internal}
+    due_date: {level: internal}
+    notice_sent_at: {level: internal}
+    hold_until: {level: confidential}
+    erased_at: {level: internal}
+    verified_at: {level: internal}
+
+  governance.deletion_evidence:
+    request_id: {level: internal}
+    run_id: {level: internal}
+    phase: {level: internal}
+    object_name: {level: internal}
+    records_affected: {level: internal}
+    result: {level: internal}
+    detail: {level: internal}
+    recorded_at: {level: internal}

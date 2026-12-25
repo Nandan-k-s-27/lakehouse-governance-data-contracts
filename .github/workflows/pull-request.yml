@@ -1,0 +1,40 @@
+name: pull-request
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with: { enable-cache: true }
+      - run: uv sync --locked --extra deploy
+      - run: uv run ruff check . && uv run ruff format --check .
+      - name: Generated SQL matches the labels
+        run: uv run lakegov render-tags --check
+
+  controls:
+    name: controls (${{ matrix.control }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        control: [personas, classification, contract, deletion, pipeline, local_uc]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with: { enable-cache: true }
+      - run: uv sync --locked --extra deploy
+      - run: uv run pytest tests/${{ matrix.control }} -q -n auto

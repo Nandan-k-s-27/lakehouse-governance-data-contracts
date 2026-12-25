@@ -1,0 +1,44 @@
+name: deploy
+# Started by hand. The `production` environment should require a reviewer.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: production
+    env:
+      DATABRICKS_HOST: ${{ vars.DATABRICKS_HOST }}
+      BUNDLE_VAR_alert_email: ${{ vars.ALERT_EMAIL }}
+      BUNDLE_VAR_pipeline_principal: ${{ vars.PIPELINE_CLIENT_ID }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - uses: databricks/setup-cli@29d6ef6fff8633171b332ddf59dcf0989cb3c42f # v1.33.0
+      - run: uv sync --locked --extra deploy
+      - name: Deploy, then apply tags, policies and grants
+        env:
+          DATABRICKS_CLIENT_ID: ${{ vars.PIPELINE_CLIENT_ID }}
+          DATABRICKS_CLIENT_SECRET: ${{ secrets.PIPELINE_CLIENT_SECRET }}
+        run: |
+          databricks bundle deploy --target prod
+          databricks bundle run deploy_governance --target prod
+      - name: Test access as each persona
+        env:
+          LAKEGOV_TARGET: databricks
+          DATABRICKS_HTTP_PATH: ${{ vars.DATABRICKS_HTTP_PATH }}
+          SOUTH_ANALYST_CLIENT_ID: ${{ vars.SOUTH_ANALYST_CLIENT_ID }}
+          SOUTH_ANALYST_CLIENT_SECRET: ${{ secrets.SOUTH_ANALYST_CLIENT_SECRET }}
+          FRAUD_INVESTIGATOR_CLIENT_ID: ${{ vars.FRAUD_INVESTIGATOR_CLIENT_ID }}
+          FRAUD_INVESTIGATOR_CLIENT_SECRET: ${{ secrets.FRAUD_INVESTIGATOR_CLIENT_SECRET }}
+          NEWCOMER_CLIENT_ID: ${{ vars.NEWCOMER_CLIENT_ID }}
+          NEWCOMER_CLIENT_SECRET: ${{ secrets.NEWCOMER_CLIENT_SECRET }}
+        run: uv run pytest tests/personas/test_personas.py -q

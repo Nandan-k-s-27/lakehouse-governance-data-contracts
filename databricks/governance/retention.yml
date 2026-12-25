@@ -1,0 +1,10 @@
+# How long each copy is kept, in days. Silver and Gold are kept while the customer relationship lasts and
+# are cleared by a deletion request, so they are not listed. docs/policy.md repeats this in plain words.
+landing_files: 30
+tables:
+  bronze.customers_raw: {column: ingested_at, days: 400}
+  bronze.orders_raw: {column: ingested_at, days: 400}
+  bronze.support_tickets_raw: {column: ingested_at, days: 400}
+  bronze.consents_raw: {column: ingested_at, days: 400}
+  quarantine.rejected_records: {column: rejected_at, days: 30}
+  silver.support_tickets: {column: created_at, days: 730}

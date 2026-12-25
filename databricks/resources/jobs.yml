@@ -1,0 +1,98 @@
+x-environment: &environment
+  - environment_key: lakegov
+    spec:
+      environment_version: "4"
+      dependencies:
+        - ../../dist/*.whl
+
+x-alerts: &alerts
+  on_failure:
+    - ${var.alert_email}
+
+resources:
+  jobs:
+    deploy_governance:
+      name: governance - deploy tags, policies and grants
+      max_concurrent_runs: 1
+      environments: *environment
+      email_notifications: *alerts
+      tasks:
+        - task_key: deploy
+          environment_key: lakegov
+          python_wheel_task:
+            package_name: lakegov
+            entry_point: lakegov
+            parameters: ["--root", "${workspace.file_path}", "--catalog", "${var.catalog}", "deploy", "--mode", "${var.policy_mode}"]
+
+    pipeline:
+      name: governance - hourly pipeline
+      max_concurrent_runs: 1
+      schedule:
+        quartz_cron_expression: 0 10 * * * ?
+        timezone_id: Asia/Kolkata
+      environments: *environment
+      email_notifications: *alerts
+      tasks:
+        - task_key: ingest
+          environment_key: lakegov
+          python_wheel_task:
+            package_name: lakegov
+            entry_point: lakegov
+            parameters: ["--root", "${workspace.file_path}", "--catalog", "${var.catalog}", "ingest"]
+        - task_key: transform
+          # Good files are loaded even when another file was rejected, so carry on after a failed ingest.
+          depends_on: [{task_key: ingest}]
+          run_if: ALL_DONE
+          environment_key: lakegov
+          python_wheel_task:
+            package_name: lakegov
+            entry_point: lakegov
+            parameters: ["--root", "${workspace.file_path}", "--catalog", "${var.catalog}", "transform"]
+        - task_key: check_labels
+          depends_on: [{task_key: transform}]
+          environment_key: lakegov
+          python_wheel_task:
+            package_name: lakegov
+            entry_point: lakegov
+            parameters: ["--root", "${workspace.file_path}", "--catalog", "${var.catalog}", "check-labels"]
+
+    erasure:
+      name: governance - daily erasure and proof
+      max_concurrent_runs: 1
+      schedule:
+        # Half past, so it does not start together with the hourly pipeline.
+        quartz_cron_expression: 0 30 2 * * ?
+        timezone_id: Asia/Kolkata
+      environments: *environment
+      email_notifications: *alerts
+      tasks:
+        - task_key: erase
+          environment_key: lakegov
+          python_wheel_task:
+            package_name: lakegov
+            entry_point: lakegov
+            parameters: ["--root", "${workspace.file_path}", "--catalog", "${var.catalog}", "erase"]
+        - task_key: verify
+          depends_on: [{task_key: erase}]
+          run_if: ALL_DONE
+          environment_key: lakegov
+          python_wheel_task:
+            package_name: lakegov
+            entry_point: lakegov
+            parameters: ["--root", "${workspace.file_path}", "--catalog", "${var.catalog}", "verify"]
+
+    retention:
+      name: governance - weekly retention
+      max_concurrent_runs: 1
+      schedule:
+        quartz_cron_expression: 0 30 3 ? * SUN
+        timezone_id: Asia/Kolkata
+      environments: *environment
+      email_notifications: *alerts
+      tasks:
+        - task_key: retention
+          environment_key: lakegov
+          python_wheel_task:
+            package_name: lakegov
+            entry_point: lakegov
+            parameters: ["--root", "${workspace.file_path}", "--catalog", "${var.catalog}", "retention"]

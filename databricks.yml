@@ -1,0 +1,40 @@
+# It lives in the root folder so that contracts/ and databricks/ are both uploaded with the jobs.
+bundle:
+  name: lakehouse-governance
+
+include:
+  - databricks/resources/*.yml
+
+sync:
+  paths:
+    - contracts
+    - databricks/governance
+
+artifacts:
+  lakegov:
+    type: whl
+    build: uv build --wheel
+    path: .
+
+variables:
+  catalog:
+    description: Catalog the project owns. An admin creates it and gives the pipeline identity MANAGE.
+    default: lake
+  policy_mode:
+    description: abac uses governed tags. manual is for workspaces that do not offer them.
+    default: abac
+  alert_email:
+    description: Who hears about failed jobs, rejected files and late deletion requests.
+  pipeline_principal:
+    description: Application id of the service principal in the governance_pipeline group.
+
+targets:
+  dev:
+    mode: development
+    default: true
+  prod:
+    mode: production
+    workspace:
+      root_path: /Workspace/Shared/lakehouse-governance
+    run_as:
+      service_principal_name: ${var.pipeline_principal}
